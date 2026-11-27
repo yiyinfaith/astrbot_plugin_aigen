@@ -8,6 +8,8 @@
   - **本地工具（Word/Excel/PPT/PDF）**：由配置模型通过多轮 Function Calling 调用内置本地办公引擎（含 Node 结构化 Word/PPT 渲染器、结构化 Excel 工作簿、受控 Excel Python 脚本、Office ↔ PDF 互转与首页预览图），纯格式互转还可本地零 Token 直出。
 - 全面接入 AIGen 计费与管理中心 WebUI：生文件模型支持在 WebUI 中配置价格表达式（含按 Token / 按次计费及 `input_files` 输入文件范围限制），本地多轮工具调用自动累加各轮真实 Token 用量结算，失败不扣费。
 - 新增统一中文交互指令与函数工具：`/生文件`（`/文件`）、`/Word`、`/Excel`、`/PPT`、`/PDF`（兼容大小写），共用 `/设置`、`/设置重置`、`/清除失败项`、`/取消`、`/生成` 交互式录入流程；新增 `generate_file` 函数工具并在 `get_generation_capabilities` 中支持 `file` 能力查询。
+- 生文件新增「【网络】生文件请求超时」（`request_timeout`，默认 600 秒）：模型内置沙盒要先写代码、运行 LibreOffice 再回答，不再被全局 120 秒请求超时截断。
+- 模型内置沙盒：已下载并作为附件发出的文件，其下载链接从回复文字中去掉（独占一行的链接整行删除，句中链接保留文件名）；提示模型把文件保存在当前工作目录。
 - 整合自开源项目 `Clhikari/astrbot_plugin_office_assistant`（v1.9.2，AGPL-3.0）的本地 Office/PDF 引擎，许可与改动说明见 `THIRD_PARTY_NOTICES.md`。
 
 ## v1.5.0

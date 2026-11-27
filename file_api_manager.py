@@ -92,6 +92,33 @@ class FileResult:
         return self.paths[0] if self.paths else None
 
 
+def _without_links(text: str, urls: set[str]) -> str:
+    """Drop links to files already sent as attachments: a line that is only the link goes,
+    a link inside a sentence keeps its label."""
+    if not urls:
+        return text
+
+    def label(match: re.Match) -> str:
+        return match.group(1) if match.group(2).strip() in urls else match.group(0)
+
+    lines = []
+    for line in text.splitlines():
+        bare = _MARKDOWN_LINK_RE.fullmatch(line.strip())
+        if bare and bare.group(2).strip() in urls:
+            continue
+        lines.append(_MARKDOWN_LINK_RE.sub(label, line))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def file_request_timeout(effective: dict) -> int:
+    """Seconds one file generation request may take (request_timeout, default 600)."""
+    try:
+        value = int(effective.get("request_timeout", 600) or 600)
+    except (TypeError, ValueError):
+        value = 600
+    return min(3600, max(30, value))
+
+
 def _safe_nonneg_int(val: Any) -> int | None:
     if type(val) in (int, float) and math.isfinite(val) and 0 <= val <= 1e12:
         return int(val)
@@ -437,7 +464,9 @@ class FileApiManager(VideoApiManager):
             url,
             effective.get("proxy_url") if effective.get("use_proxy") else None,
         )
-        timeout_sec = max(10, int(effective.get("timeout", 120) or 120))
+        # A sandbox turn writes and runs code (python-docx, LibreOffice...) before it answers:
+        # minutes, not the global single-request timeout.
+        timeout_sec = file_request_timeout(effective)
         session = await self._get_session()
         track(state="submitted")
         async with session.post(
@@ -641,7 +670,8 @@ class FileApiManager(VideoApiManager):
         system_hint = (
             "你是一个具备文件读取、代码执行与文档生成能力的 AI 助手。"
             "请直接使用你的内置工具/沙盒处理用户附带的文件并按要求生成高质量的 Word/Excel/PPT/PDF 或文本文件。"
-            "如果生成了文件，请直接返回文件附件或可下载链接，并附简洁中文说明。"
+            "生成的文件请保存在当前工作目录（不要放在 /tmp 等临时目录），"
+            "并直接返回文件附件或可下载链接，附简洁中文说明。"
         )
 
         if mode == "gemini_official":
@@ -959,7 +989,8 @@ class FileApiManager(VideoApiManager):
         fallback_urls: list[str] = []
         used_names: set[str] = set()
         seen_urls: set[str] = set()
-        max_bytes = max(1, int(effective.get("max_file_size_mb", 20) or 20)) * 1024 * 1024
+        downloaded_urls: set[str] = set()
+        max_bytes =max(1, int(effective.get("max_file_size_mb", 20) or 20)) * 1024 * 1024
 
         def unique_path(hint_name: str, mime: str, idx: int) -> Path:
             ext = _ext_from_mime(mime)
@@ -1003,8 +1034,9 @@ class FileApiManager(VideoApiManager):
             path = unique_path(chosen_name, final_mime, idx)
             await asyncio.to_thread(path.write_bytes, raw)
             saved_paths.append(path)
+            downloaded_urls.add(remote_url)
 
-        return cleaned_text, saved_paths, fallback_urls
+        return _without_links(cleaned_text, downloaded_urls), saved_paths, fallback_urls
 
     @staticmethod
     def _decode_inline_data(value: str, fallback_mime: str = "") -> tuple[bytes, str] | None:
