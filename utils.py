@@ -14,29 +14,39 @@ MAX_IMAGE_BYTES = 100 * 1024 * 1024
 MAX_API_RESPONSE_BYTES = 150 * 1024 * 1024
 
 
-def concise_error_detail(value: Any, limit: int = 220) -> str:
+def concise_error_detail(value: Any, limit: int = 220, _depth: int = 0) -> str:
     """Extract a short, credential-safe explanation from an upstream error."""
+    if _depth > 6:
+        return ""
     if isinstance(value, dict):
         code = value.get("code") or value.get("type") or ""
         message = next(
             (
                 value.get(key)
                 for key in ("message", "detail", "reason", "status_msg", "error")
-                if isinstance(value.get(key), (str, dict)) and value.get(key)
+                if isinstance(value.get(key), (str, dict, list)) and value.get(key)
             ),
             "",
         )
-        if isinstance(message, dict):
-            message = concise_error_detail(message, limit)
+        if isinstance(message, (dict, list)):
+            message = concise_error_detail(message, limit, _depth + 1)
         text = f"{code}: {message}" if code and message else str(message or code)
+    elif isinstance(value, list):
+        parts = [
+            detail
+            for item in value[:5]
+            if (detail := concise_error_detail(item, limit, _depth + 1))
+        ]
+        text = "; ".join(parts)
     else:
         text = str(value or "")
-        try:
-            parsed = json.loads(text)
-        except (ValueError, TypeError):
-            parsed = None
-        if isinstance(parsed, (dict, list)):
-            return concise_error_detail(parsed, limit)
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(text)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                return concise_error_detail(parsed, limit, _depth + 1)
     text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", text)
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"(?i)bearer\s+[^\s,;]+", "Bearer [redacted]", text)
@@ -143,6 +153,65 @@ def is_public_ip(value: str) -> bool:
     return address.is_global and not address.is_multicast
 
 
+class UnsafeUrlError(ValueError):
+    """Raised when a URL resolves to a local, private, or disallowed address."""
+
+
+def redact_url_for_log(url: Any) -> str:
+    """Return URL without credentials or query string for safe logging/errors."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        if not parts.scheme or not parts.netloc:
+            return raw.split("?", 1)[0]
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        return raw.split("?", 1)[0]
+
+
+def ensure_safe_artifact_url(url: str, allowed_host: str = "") -> bool:
+    """Validate an upstream-returned artifact URL against SSRF targets.
+
+    Allows the administrator-configured API host (``allowed_host``) and public
+    domains (including when local TUN/proxy Fake-IP DNS is active), while
+    blocking non-HTTP(S) schemes, embedded credentials, ``localhost``/internal
+    hostnames, and literal private/loopback/link-local/metadata IP addresses.
+
+    Returns ``True`` when the URL targets ``allowed_host`` directly.
+    """
+    parts = urlsplit(str(url or ""))
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if parts.scheme not in {"http", "https"} or not host or parts.username or parts.password:
+        raise UnsafeUrlError("返回产物链接协议或认证格式不受支持。")
+    clean_allowed = (allowed_host or "").strip().lower().rstrip(".")
+    if clean_allowed and host == clean_allowed:
+        return True
+    if host in {"localhost", "ip6-localhost", "ip6-loopback"} or host.endswith(
+        (".localhost", ".local", ".internal")
+    ):
+        raise UnsafeUrlError("出于安全考虑，拒绝访问指向本机或内网域名的产物链接。")
+    host_no_zone = host.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(host_no_zone)
+    except ValueError:
+        try:
+            addr = ipaddress.IPv4Address(socket.inet_aton(host_no_zone))
+        except OSError:
+            return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    if not (addr.is_global and not addr.is_multicast):
+        raise UnsafeUrlError("出于安全考虑，拒绝访问指向本机或内网 IP 的产物链接。")
+    return False
+
+
 async def ensure_public_url(url: str) -> None:
     """Reject user-supplied URLs that point at the bot host or a private network.
 
@@ -150,12 +219,12 @@ async def ensure_public_url(url: str) -> None:
         url: An HTTP(S) URL taken from untrusted message text.
 
     Raises:
-        ValueError: If the scheme is unsupported or any resolved address is private.
+        UnsafeUrlError: If the scheme is unsupported or any resolved address is private.
     """
     parts = urlsplit(str(url or ""))
     host = parts.hostname or ""
     if parts.scheme not in {"http", "https"} or not host:
-        raise ValueError("图片链接必须是 http(s) 公网地址。")
+        raise UnsafeUrlError("图片链接必须是 http(s) 公网地址。")
     try:
         ipaddress.ip_address(host)
         addresses = [host]
@@ -165,10 +234,10 @@ async def ensure_public_url(url: str) -> None:
                 host, parts.port or (443 if parts.scheme == "https" else 80)
             )
         except OSError as exc:
-            raise ValueError("图片链接的域名无法解析。") from exc
+            raise UnsafeUrlError("图片链接的域名无法解析。") from exc
         addresses = [info[4][0] for info in infos]
     if not addresses or not all(is_public_ip(address) for address in addresses):
-        raise ValueError("出于安全考虑，不读取指向本机或内网地址的图片链接。")
+        raise UnsafeUrlError("出于安全考虑，不读取指向本机或内网地址的图片链接。")
 
 
 class PublicResolver(aiohttp.abc.AbstractResolver):
@@ -184,7 +253,7 @@ class PublicResolver(aiohttp.abc.AbstractResolver):
             if is_public_ip(record["host"])
         ]
         if not records:
-            raise OSError("出于安全考虑，不读取指向本机或内网地址的图片链接。")
+            raise UnsafeUrlError("出于安全考虑，不读取指向本机或内网地址的图片链接。")
         return records
 
     async def close(self):

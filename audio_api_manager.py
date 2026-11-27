@@ -13,7 +13,7 @@ import uuid
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 
@@ -29,7 +29,7 @@ from .video_api_manager import (
     render_template,
 )
 from .video_router import InvalidMediaError, VideoError
-from .utils import concise_error_detail
+from .utils import UnsafeUrlError, concise_error_detail, ensure_safe_artifact_url
 
 
 @dataclass
@@ -235,6 +235,8 @@ class AudioApiManager(VideoApiManager):
                     raise VideoError(
                         "AutoDL 原生音频格式仅接入 IndexTTS-2；其他工作流请配置自定义接口。"
                     )
+                if not audios:
+                    raise VideoError("IndexTTS-2 需要至少 1 段参考音频。")
                 body = {
                     "prompt_text": text,
                     "prompt_simple": audios[0],
@@ -692,15 +694,18 @@ class AudioApiManager(VideoApiManager):
         elif mode == "gemini_official":
             parts = json_path(data, "candidates.0.content.parts") or []
             for part in parts:
-                inline = part.get("inlineData", {}) if isinstance(part, dict) else {}
-                if inline.get("mimeType", "").startswith("audio/") and inline.get(
-                    "data"
-                ):
+                if not isinstance(part, dict):
+                    continue
+                inline = part.get("inlineData") or part.get("inline_data")
+                if not isinstance(inline, dict):
+                    continue
+                part_mime = str(inline.get("mimeType") or inline.get("mime_type") or "")
+                if part_mime.startswith("audio/") and inline.get("data"):
                     try:
                         raw = base64.b64decode(inline["data"], validate=True)
                     except (ValueError, TypeError) as exc:
                         raise VideoError("Gemini 返回了无效的 Base64 音频。") from exc
-                    mime = inline["mimeType"]
+                    mime = part_mime
                     break
         task_id, status, artifact_url, error = self.parse_task(data)
         error = error.replace(key, "[redacted]")
@@ -782,6 +787,8 @@ class AudioApiManager(VideoApiManager):
                 _, status, artifact_url, error = self.parse_task(data)
                 error = error.replace(key, "[redacted]")
                 errors = 0
+            except InvalidMediaError:
+                raise
             except (aiohttp.ClientError, asyncio.TimeoutError, VideoError) as exc:
                 errors += 1
                 if errors > 3 or (
@@ -789,27 +796,45 @@ class AudioApiManager(VideoApiManager):
                     and exc.status < 500
                     and exc.status not in {408, 429}
                 ):
+                    safe_detail = concise_error_detail(
+                        str(exc).replace(key, "[redacted]")
+                    ).replace("视频", "音频")
                     raise VideoError(
-                        f"音频查询中断（ID：{task_id}）：{exc}；勿重复提交。"
+                        f"音频查询中断（ID：{task_id}）：{safe_detail}；勿重复提交。"
                     ) from exc
         if status.strip().lower() in failure:
             track(state="failed")
             raise VideoError(f"音频任务失败（ID：{task_id}）：{error or status}")
         if raw is not None:
             fmt = str(self.config.get("response_format", "wav"))
-            if mime.lower().startswith(("audio/l16", "audio/pcm")) or fmt == "pcm":
+            head = raw[:32]
+            already_encoded = bool(
+                (head[:4] == b"RIFF" and head[8:12] == b"WAVE")
+                or head.startswith(
+                    (b"ID3", b"fLaC", b"OggS", b"#!AMR", b"#!SILK", b"\x02#!SILK")
+                )
+                or (len(head) > 8 and head[4:8] == b"ftyp")
+            )
+            should_wrap_pcm = mime.lower().startswith(("audio/l16", "audio/pcm")) or (
+                fmt == "pcm"
+                and mode in {"openai_speech", "minimax_speech", "openai_chat"}
+                and not already_encoded
+            )
+            if should_wrap_pcm:
                 rate_match = re.search(r"rate=(\d+)", mime)
                 rate = (
                     int(rate_match[1])
                     if rate_match
-                    else int(self.config.get("sample_rate", 32000))
+                    else int(self.config.get("sample_rate", 32000) or 32000)
                     if mode == "minimax_speech"
                     else 24000
                 )
+                if rate <= 0:
+                    rate = 24000
                 output = io.BytesIO()
                 with wave.open(output, "wb") as wav:
                     wav.setnchannels(
-                        int(self.config.get("channels", 1))
+                        max(1, int(self.config.get("channels", 1) or 1))
                         if mode == "minimax_speech"
                         else 1
                     )
@@ -919,32 +944,55 @@ class AudioApiManager(VideoApiManager):
             raise VideoError("音频地址必须是有效 HTTP(S) URL。")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         path = self.data_dir / (uuid.uuid4().hex + ".part")
-        maximum = max(1, int(self.config.get("max_audio_size_mb", 50))) * 1024 * 1024
+        maximum = max(1, int(self.config.get("max_audio_size_mb") or 50)) * 1024 * 1024
+        timeout = max(
+            1,
+            int(
+                self.config.get("result_audio_download_timeout")
+                or self.config.get("timeout")
+                or 300
+            ),
+        )
+        base_host = (urlsplit(str(self.config.get("base_url") or "")).hostname or "").lower()
         session = await self._get_session()
+        use_proxy = (
+            self.config.get("proxy_url")
+            if self.config.get("use_proxy")
+            else None
+        )
+
         try:
-            async with session.get(
-                url,
-                headers={},
-                timeout=aiohttp.ClientTimeout(
-                    total=max(
-                        1, int(self.config.get("result_audio_download_timeout", 300))
-                    )
-                ),
-                proxy=self._get_request_proxy(
-                    url,
-                    self.config.get("proxy_url")
-                    if self.config.get("use_proxy")
-                    else None,
-                ),
-            ) as response:
-                response.raise_for_status()
-                total = 0
-                with path.open("wb") as out:
-                    async for chunk in response.content.iter_chunked(65536):
-                        total += len(chunk)
-                        if total > maximum:
-                            raise VideoError("音频超过下载大小上限。")
-                        out.write(chunk)
+            current = url
+            ensure_safe_artifact_url(current, base_host)
+            downloaded = False
+            for _hop in range(6):
+                cur_proxy = self._get_request_proxy(current, use_proxy)
+                async with session.get(
+                    current,
+                    headers={},
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                    proxy=cur_proxy,
+                    allow_redirects=False,
+                ) as response:
+                    if response.status in {301, 302, 303, 307, 308}:
+                        loc = response.headers.get("Location")
+                        if not loc:
+                            raise aiohttp.ClientError("重定向缺少 Location")
+                        current = urljoin(current, loc)
+                        ensure_safe_artifact_url(current, base_host)
+                        continue
+                    response.raise_for_status()
+                    total = 0
+                    with path.open("wb") as out:
+                        async for chunk in response.content.iter_chunked(65536):
+                            total += len(chunk)
+                            if total > maximum:
+                                raise VideoError("音频超过下载大小上限。")
+                            out.write(chunk)
+                    downloaded = True
+                    break
+            if not downloaded:
+                raise aiohttp.ClientError("音频下载重定向次数过多")
             with path.open("rb") as check:
                 head = check.read(32)
             if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
@@ -971,5 +1019,8 @@ class AudioApiManager(VideoApiManager):
             completed = path.with_suffix(suffix)
             path.replace(completed)
             return completed
+        except UnsafeUrlError as exc:
+            track(state="failed")
+            raise InvalidMediaError(str(exc)) from exc
         finally:
             path.unlink(missing_ok=True)

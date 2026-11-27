@@ -95,6 +95,7 @@ class ImageManager:
                     state["rejected"] = "图片链接重定向次数过多。"
                     return None
             except ValueError as exc:
+                state["rejected"] = str(exc)
                 logger.warning("User image URL rejected: %s", exc)
                 return None
             except Exception:
@@ -241,7 +242,7 @@ class ImageManager:
                 w, h = img_conv.size
                 if w > max_side or h > max_side:
                     ratio = min(max_side / w, max_side / h)
-                    new_size = (int(w * ratio), int(h * ratio))
+                    new_size = (max(1, int(w * ratio)), max(1, int(h * ratio)))
                     img_conv = img_conv.resize(new_size, PILImage.Resampling.LANCZOS)
 
                 out = io.BytesIO()
@@ -295,12 +296,17 @@ class ImageManager:
         if self._is_avatar_source(src):
             return False
 
-        if (
-            src.startswith("http://")
-            or src.startswith("https://")
-            or src.startswith("base64://")
-        ):
+        lower = src.lower()
+        if lower.startswith(("http://", "https://", "base64://", "data:image/")):
             return True
+
+        if lower.startswith("file://"):
+            from .video_api_manager import local_media_path
+
+            try:
+                return local_media_path(src).is_file()
+            except Exception:
+                return False
 
         if len(src) < 512:
             try:
@@ -356,14 +362,20 @@ class ImageManager:
         )
         if callable(action):
             try:
-                payload = await action("get_msg", message_id=int(reply_id))
-                payload = payload.get("data", payload)
+                msg_id = int(reply_id) if str(reply_id).lstrip("-").isdigit() else reply_id
+                payload = await action("get_msg", message_id=msg_id)
+                payload = (
+                    payload.get("data")
+                    if isinstance(payload, dict) and isinstance(payload.get("data"), dict)
+                    else (payload if isinstance(payload, dict) else {})
+                )
                 from astrbot.api import message_components
 
                 components = []
-                for item in payload.get("message", []):
+                for item in payload.get("message", []) or []:
                     if not isinstance(item, dict):
                         continue
+                    seg_type = item.get("type")
                     cls = getattr(
                         message_components,
                         {
@@ -373,17 +385,17 @@ class ImageManager:
                             "file": "File",
                             "text": "Plain",
                             "at": "At",
-                        }.get(item.get("type"), ""),
+                            "reply": "Reply",
+                        }.get(seg_type, ""),
                         None,
                     )
-                    if cls:
-                        data = item.get("data", {})
-                        if item.get("type") == "file":
-                            # OneBot file_id/file_name are not AstrBot File
-                            # constructor arguments. Resolve the download URL
-                            # before constructing a quoted file component.
+                    if not cls:
+                        continue
+                    data = item.get("data") if isinstance(item.get("data"), dict) else {}
+                    try:
+                        if seg_type == "file":
                             file_id = data.get("file_id") or data.get("id")
-                            url = data.get("url", "")
+                            url = str(data.get("url") or "")
                             if not url and file_id:
                                 actions = [("get_file", {"file_id": file_id})]
                                 group_id = getattr(
@@ -408,7 +420,14 @@ class ImageManager:
                                 for name, params in actions:
                                     try:
                                         result = await action(name, **params)
-                                        result = result.get("data", result)
+                                        result = (
+                                            result.get("data")
+                                            if isinstance(result, dict)
+                                            and isinstance(result.get("data"), dict)
+                                            else (
+                                                result if isinstance(result, dict) else {}
+                                            )
+                                        )
                                         candidate = (
                                             result.get("url")
                                             or result.get("file")
@@ -438,7 +457,28 @@ class ImageManager:
                                 )
                             )
                         else:
-                            components.append(cls(**data))
+                            try:
+                                sig = inspect.signature(cls.__init__)
+                                has_var_kw = any(
+                                    p.kind == inspect.Parameter.VAR_KEYWORD
+                                    for p in sig.parameters.values()
+                                )
+                                filtered = (
+                                    data
+                                    if has_var_kw
+                                    else {
+                                        k: v
+                                        for k, v in data.items()
+                                        if k in sig.parameters
+                                    }
+                                )
+                                components.append(cls(**filtered))
+                            except (ValueError, TypeError):
+                                components.append(cls(**data))
+                    except Exception as seg_exc:  # noqa: BLE001
+                        logger.debug(
+                            "Skipped OneBot segment type=%s: %s", seg_type, seg_exc
+                        )
                 return components
             except Exception as exc:
                 logger.debug("Could not fetch OneBot quoted media: %s", exc)
@@ -752,7 +792,9 @@ class ImageManager:
         # only after ImageResolver talks to the adapter.
         if getattr(event, "get_platform_name", lambda: "")() == "aiocqhttp":
             try:
-                refs.extend(await ImageResolver(event).resolve_for_llm(refs))
+                resolved_refs = await ImageResolver(event).resolve_for_llm(refs)
+                if resolved_refs:
+                    refs = list(resolved_refs)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Quoted image URL resolution failed: %s", exc)
 
@@ -787,28 +829,48 @@ class ImageManager:
             if not src:
                 return None
 
-            is_local_file = False
-            if (
+            lower = src.lower()
+            public_state = _PUBLIC_ONLY.get()
+            if public_state is not None and not lower.startswith(("http://", "https://")):
+                public_state["rejected"] = "图片链接必须是 http(s) 公网地址。"
+                return None
+
+            local_path: Path | None = None
+            if lower.startswith("file://"):
+                from .video_api_manager import local_media_path
+
+                try:
+                    candidate = local_media_path(src)
+                    if candidate.is_file():
+                        local_path = candidate
+                except (OSError, ValueError):
+                    pass
+            elif (
                 len(src) < 512
-                and not src.startswith("http")
-                and not src.startswith("base64://")
+                and not lower.startswith(("http://", "https://", "base64://", "data:"))
             ):
                 try:
-                    if Path(src).is_file():
-                        is_local_file = True
+                    candidate = Path(src)
+                    if candidate.is_file():
+                        local_path = candidate
                 except (OSError, ValueError):
                     pass
 
-            if src.startswith("http"):
+            if lower.startswith(("http://", "https://")):
                 raw = await self._download_image(src)
-            elif src.startswith("base64://"):
+            elif lower.startswith("base64://"):
                 if len(src) - 9 > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
                     raise ValueError("Inline image exceeds 100MB")
                 raw = await loop.run_in_executor(None, base64.b64decode, src[9:])
-            elif is_local_file:
-                if Path(src).stat().st_size > MAX_IMAGE_BYTES:
+            elif lower.startswith("data:image/") and ";base64," in lower:
+                _, _, b64 = src.partition(",")
+                if len(b64) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+                    raise ValueError("Inline image exceeds 100MB")
+                raw = await loop.run_in_executor(None, base64.b64decode, b64)
+            elif local_path is not None:
+                if local_path.stat().st_size > MAX_IMAGE_BYTES:
                     raise ValueError("Local image exceeds 100MB")
-                raw = await loop.run_in_executor(None, Path(src).read_bytes)
+                raw = await loop.run_in_executor(None, local_path.read_bytes)
             else:
                 logger.debug(f"跳过无效图片来源: {src[:80]}")
                 return None

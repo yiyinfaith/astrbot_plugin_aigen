@@ -73,6 +73,33 @@ def text_media(text: str) -> tuple[list[str], list[str]]:
     return audio, video
 
 
+def _is_local_file(src: str) -> bool:
+    if not src or len(src) >= 512:
+        return False
+    try:
+        return Path(src).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _resolve_event_bot(event):
+    if not event:
+        return None
+    for attr in ("bot", "client", "robot", "adapter", "get_bot", "get_client"):
+        val = getattr(event, attr, None)
+        if callable(val):
+            try:
+                val = val()
+            except Exception:  # noqa: BLE001
+                val = None
+        if val is not None and (
+            callable(getattr(val, "call_action", None))
+            or callable(getattr(getattr(val, "api", None), "call_action", None))
+        ):
+            return val
+    return getattr(event, "bot", None)
+
+
 async def resolve_media(source: str, kind: str, event=None) -> str:
     source = str(source or "").strip()
     if not source:
@@ -82,13 +109,13 @@ async def resolve_media(source: str, kind: str, event=None) -> str:
         return source
     # QQ voice/file tokens are not public media URLs. Ask the adapter to export
     # audio as MP3; never label SILK/AMR bytes as MPEG.
-    bot = getattr(event, "bot", None)
+    bot = _resolve_event_bot(event)
     action = getattr(bot, "call_action", None) or getattr(
         getattr(bot, "api", None), "call_action", None
     )
     opaque = (
         not source.startswith(("http://", "https://", "file://", "base64://"))
-        and not Path(source).is_file()
+        and not _is_local_file(source)
     )
     if action and (
         opaque
@@ -103,7 +130,11 @@ async def resolve_media(source: str, kind: str, event=None) -> str:
                 file=source,
                 **({"out_format": "mp3"} if kind == "audio" else {}),
             )
-            data = data.get("data", data)
+            data = (
+                data.get("data")
+                if isinstance(data, dict) and isinstance(data.get("data"), dict)
+                else (data if isinstance(data, dict) else {})
+            )
             source = str(data.get("url") or data.get("file") or "")
         except Exception as exc:
             raise VideoError(
@@ -119,8 +150,12 @@ async def resolve_media(source: str, kind: str, event=None) -> str:
             raise VideoError("参考媒体 Base64 无效。") from exc
         suffix = ""
     else:
-        path = local_media_path(source)
-        if not path.is_file():
+        try:
+            path = local_media_path(source)
+            is_file = path.is_file()
+        except (OSError, ValueError):
+            is_file = False
+        if not is_file:
             raise VideoError(f"无法读取参考{kind}；请重新发送并引用媒体文件。")
         if path.stat().st_size > 20 * 1024 * 1024:
             raise VideoError("内联参考媒体超过 20MB，请提供公开 URL。")
@@ -143,13 +178,15 @@ async def resolve_media(source: str, kind: str, event=None) -> str:
     else:
         mime = (
             "audio/wav"
-            if raw.startswith(b"RIFF")
+            if raw.startswith(b"RIFF") and raw[8:12] not in {b"WEBP", b"AVI "}
             else "audio/flac"
             if raw.startswith(b"fLaC")
             else "audio/ogg"
             if raw.startswith(b"OggS")
             else "audio/mp4"
             if b"ftyp" in raw[:64]
+            else "audio/aac"
+            if len(raw) > 1 and raw[0] == 255 and raw[1] & 0xF6 == 0xF0
             else "audio/mpeg"
             if raw.startswith(b"ID3")
             or (len(raw) > 1 and raw[0] == 255 and raw[1] & 224 == 224)
@@ -244,14 +281,16 @@ async def normalize_media_event(event, image_manager):
         recovered = await image_manager._fetch_reply_components(
             event, getattr(message, "message_id", None)
         )
-        if len([seg for seg in recovered if type(seg).__name__ == "File"]) < len(
-            raw_files
-        ):
+        recovered_files = [
+            seg for seg in (recovered or []) if type(seg).__name__ == "File"
+        ]
+        if len(recovered_files) < len(raw_files):
             raise VideoError(
                 "QQ 文件消息未能读取完整，请单独重新发送文件；未提交生成任务。"
             )
-        chain = recovered
-        files = [seg for seg in chain if type(seg).__name__ == "File"]
+        # Preserve existing non-File components (such as Reply) while replacing omitted Files.
+        chain = [seg for seg in chain if type(seg).__name__ != "File"] + recovered_files
+        files = recovered_files
     for seg in files:
         if not component_media_kind(seg):
             raise VideoError(
@@ -260,7 +299,7 @@ async def normalize_media_event(event, image_manager):
         source = _component_source(seg)
         if source.startswith(
             ("http://", "https://", "data:", "base64://", "file://")
-        ) or (source and Path(source).is_file()):
+        ) or _is_local_file(source):
             continue
         bot = await image_manager._resolve_bot_for_context(event)
         action = getattr(bot, "call_action", None) or getattr(
@@ -285,11 +324,15 @@ async def normalize_media_event(event, image_manager):
             for name, params in actions:
                 try:
                     result = await asyncio.wait_for(action(name, **params), timeout=30)
-                    result = result.get("data", result)
+                    result = (
+                        result.get("data")
+                        if isinstance(result, dict) and isinstance(result.get("data"), dict)
+                        else (result if isinstance(result, dict) else {})
+                    )
                     url = str(result.get("url") or result.get("file") or "")
                     if url and (
                         url.startswith(("http://", "https://", "data:", "base64://"))
-                        or local_media_path(url).is_file()
+                        or _is_local_file(str(local_media_path(url)))
                     ):
                         break
                     url = ""

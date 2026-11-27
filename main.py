@@ -9,6 +9,8 @@ request modes use one implementation.
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -225,68 +227,83 @@ class ImageGeneratorPlugin(Star):
                 except OSError as exc:
                     logger.debug("Could not clean video cache %s: %s", path, exc)
 
+    @staticmethod
+    def _safe_int(value: Any, default: int, minimum: int = 0) -> int:
+        try:
+            if value is None or value == "" or isinstance(value, bool):
+                return max(minimum, default)
+            return max(minimum, int(value))
+        except (ValueError, TypeError, OverflowError):
+            return max(minimum, default)
+
     async def _cleanup_video_cache(self):
         """Keep completed MP4s for platform delivery; never touch user files."""
+        import shutil
+
         while True:
             await asyncio.sleep(3600)
-            cutoff = (
-                datetime.now(timezone.utc).timestamp()
-                - max(1, int(self.video_conf.get("cache_hours", 24))) * 3600
-            )
-
-            def cleanup(cutoff=cutoff):
-                # Video polling writes one JSON task record next to each MP4.
-                # Both are plugin-owned cache artifacts and must age out
-                # together; otherwise long-running bots leak one metadata file
-                # for every submitted task even after the video is removed.
-                self._cleanup_cache_files(self.video_mgr.data_dir, cutoff)
-
             try:
-                await asyncio.to_thread(cleanup)
-            except OSError as exc:
-                logger.warning("Could not clean video cache: %s", exc)
-            audio_mgr = getattr(self, "audio_mgr", None)
-            if audio_mgr is not None:
-                audio_cutoff = (
+                cutoff = (
                     datetime.now(timezone.utc).timestamp()
-                    - max(1, int(self.audio_conf.get("cache_hours", 24))) * 3600
-                )
-
-                def cleanup_audio(cutoff=audio_cutoff, manager=audio_mgr):
-                    for path in manager.data_dir.glob("*"):
-                        if path.is_file() and path.stat().st_mtime < cutoff:
-                            path.unlink(missing_ok=True)
-
-                try:
-                    await asyncio.to_thread(cleanup_audio)
-                except OSError as exc:
-                    logger.warning("Could not clean audio cache: %s", exc)
-            file_mgr = getattr(self, "file_mgr", None)
-            if file_mgr is not None:
-                import shutil
-
-                file_cutoff = (
-                    datetime.now(timezone.utc).timestamp()
-                    - max(1, int(getattr(self, "file_conf", {}).get("cache_hours", 24)))
+                    - self._safe_int(self.video_conf.get("cache_hours", 24), 24, 1)
                     * 3600
                 )
 
-                def cleanup_files(cutoff=file_cutoff, manager=file_mgr):
-                    if not manager.data_dir.exists():
-                        return
-                    for entry in manager.data_dir.iterdir():
-                        try:
-                            if entry.stat().st_mtime < cutoff:
-                                if entry.is_dir():
-                                    shutil.rmtree(entry, ignore_errors=True)
-                                else:
-                                    entry.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                def cleanup(cutoff=cutoff):
+                    self._cleanup_cache_files(self.video_mgr.data_dir, cutoff)
 
+                await asyncio.to_thread(cleanup)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not clean video cache: %s", exc)
+            audio_mgr = getattr(self, "audio_mgr", None)
+            if audio_mgr is not None:
                 try:
+                    audio_cutoff = (
+                        datetime.now(timezone.utc).timestamp()
+                        - self._safe_int(self.audio_conf.get("cache_hours", 24), 24, 1)
+                        * 3600
+                    )
+
+                    def cleanup_audio(cutoff=audio_cutoff, manager=audio_mgr):
+                        for path in manager.data_dir.glob("*"):
+                            if path.is_file() and path.stat().st_mtime < cutoff:
+                                path.unlink(missing_ok=True)
+
+                    await asyncio.to_thread(cleanup_audio)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Could not clean audio cache: %s", exc)
+            file_mgr = getattr(self, "file_mgr", None)
+            if file_mgr is not None:
+                try:
+                    file_cutoff = (
+                        datetime.now(timezone.utc).timestamp()
+                        - self._safe_int(
+                            getattr(self, "file_conf", {}).get("cache_hours", 24), 24, 1
+                        )
+                        * 3600
+                    )
+
+                    def cleanup_files(cutoff=file_cutoff, manager=file_mgr):
+                        if not manager.data_dir.exists():
+                            return
+                        for entry in manager.data_dir.iterdir():
+                            try:
+                                if entry.stat().st_mtime < cutoff:
+                                    if entry.is_dir():
+                                        shutil.rmtree(entry, ignore_errors=True)
+                                    else:
+                                        entry.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+
                     await asyncio.to_thread(cleanup_files)
-                except OSError as exc:
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
                     logger.warning("Could not clean file cache: %s", exc)
 
     def _bot_id(self, event: AstrMessageEvent) -> str:
@@ -565,9 +582,14 @@ class ImageGeneratorPlugin(Star):
                 "generating_msg_template", "🎨 收到请求，正在生成 [{preset}]..."
             )
         )
-        feedback = template.replace("{preset}", display_name)
         if not display_name:
-            feedback = feedback.replace(" [{preset}]", "").replace("[{preset}]", "")
+            feedback = (
+                template.replace(" [{preset}]", "")
+                .replace("[{preset}]", "")
+                .replace("{preset}", "")
+            )
+        else:
+            feedback = template.replace("{preset}", display_name)
 
         source_url = ""
         source_expiry = ""
@@ -617,6 +639,14 @@ class ImageGeneratorPlugin(Star):
             return [Plain(str(exc))]
         except ImageDownloadError as exc:
             logger.warning("图片本地下载失败，准备使用公网链接回退：%s", exc)
+            if getattr(exc, "url", ""):
+                self._set_completed_media_units(event, 1)
+                try:
+                    await self.data_mgr.record_usage(
+                        event.get_sender_id(), event.get_group_id(), "image"
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug("Could not record fallback image usage")
             if dispatch_result:
                 return await self._deliver_image_fallback(
                     event,
@@ -878,11 +908,18 @@ class ImageGeneratorPlugin(Star):
             if result is not None:
                 yield result
             return
+        has_prefix = self._has_astrbot_prefix(event, raw_text)
+        collection = self._video_collections.get(key)
         audio_argument = self._resolve_audio_command(raw_text)
+        audio_enabled = getattr(self, "audio_conf", {}).get("enabled", True)
         if audio_argument is not None and (
-            self._has_astrbot_prefix(event, raw_text)
-            or not getattr(self, "audio_conf", {}).get(
-                "custom_prompt_need_prefix", True
+            has_prefix
+            or (
+                not collection
+                and audio_enabled
+                and not getattr(self, "audio_conf", {}).get(
+                    "custom_prompt_need_prefix", True
+                )
             )
         ):
             event.stop_event()
@@ -891,12 +928,19 @@ class ImageGeneratorPlugin(Star):
                 yield event.chain_result(result)
             return
         file_cmd = self._resolve_file_command(raw_text)
-        if file_cmd is not None and (
-            self._has_astrbot_prefix(event, raw_text)
-            or not getattr(self, "file_conf", {}).get(
+        file_enabled = getattr(self, "file_conf", {}).get("enabled", True)
+        # Never hijack common English/Chinese words (word/excel/ppt/pdf/文件) without a prefix.
+        bare_file_allowed = (
+            file_cmd is not None
+            and not collection
+            and file_enabled
+            and not getattr(self, "file_conf", {}).get(
                 "custom_prompt_need_prefix", True
             )
-        ):
+            and file_cmd[0] == "auto"
+            and not (text == "文件" or text.startswith("文件 "))
+        )
+        if file_cmd is not None and (has_prefix or bare_file_allowed):
             event.stop_event()
             file_target, file_prompt = file_cmd
             result = await self._collect_video_request(
@@ -909,9 +953,8 @@ class ImageGeneratorPlugin(Star):
             if result:
                 yield event.chain_result(result)
             return
-        collection = self._video_collections.get(key)
         image_start = self._resolve_preset_prompt(raw_text, "image")
-        if self._has_astrbot_prefix(event, raw_text) and (
+        if has_prefix and (
             any(
                 text == cmd or text.startswith(cmd + " ") for cmd in self._DRAW_COMMANDS
             )
@@ -924,24 +967,30 @@ class ImageGeneratorPlugin(Star):
             "设置",
             "设置重置",
             "清除失败项",
-        } and self._has_astrbot_prefix(event, raw_text)
+        } and has_prefix
         if collection or control:
             event.stop_event()
             restart = self._resolve_preset_prompt(raw_text, "video")
-            is_start = any(
-                text == cmd or text.startswith(cmd + " ")
-                for cmd in self._VIDEO_COMMANDS
-            ) and self._has_astrbot_prefix(event, raw_text)
+            is_start = (
+                any(
+                    text == cmd or text.startswith(cmd + " ")
+                    for cmd in self._VIDEO_COMMANDS
+                )
+                and has_prefix
+            )
             if restart is not None and restart[1] == "自定义":
                 is_start = is_start or (
-                    self._has_astrbot_prefix(event, raw_text)
+                    has_prefix
                     or not self.video_conf.get("custom_prompt_need_prefix", True)
                 )
+            restart_prompt = None
+            restart_preset = "自定义"
+            if is_start and not control:
+                restart_prompt, restart_preset, _ = self._resolve_video_prompt(raw_text)
             result = await self._collect_video_request(
                 event,
-                self._resolve_video_prompt(raw_text)[0]
-                if is_start and not control
-                else None,
+                restart_prompt,
+                restart_preset,
                 start=is_start and not control,
             )
             if result:
@@ -981,13 +1030,32 @@ class ImageGeneratorPlugin(Star):
                 else self._resolve_draw_prompt(text)
             )
         else:
-            candidates = [
+            raw_candidates = [
                 (k, self._resolve_preset_prompt(text, k))
                 for k in ("image", "video", "audio")
             ]
-            # Explicit custom prefixes beat keyword matches; for overlapping
-            # keywords use the longest, preserving image precedence on ties.
-            candidates = [(k, r) for k, r in candidates if r is not None]
+            # Filter out candidates whose prefix policy rejects this message before
+            # picking the longest match, so an ineligible preset cannot shadow a valid one.
+            candidates = []
+            for k, r in raw_candidates:
+                if r is None:
+                    continue
+                _, p_name, _ = r
+                c_conf = (
+                    self.audio_conf
+                    if k == "audio"
+                    else self.video_conf
+                    if k == "video"
+                    else self.conf
+                )
+                np_key = (
+                    "custom_prompt_need_prefix"
+                    if p_name == "自定义"
+                    else "preset_need_prefix"
+                )
+                if c_conf.get(np_key, p_name == "自定义") and not has_prefix:
+                    continue
+                candidates.append((k, r))
             if not candidates:
                 return
             kind, resolved = max(
@@ -1101,6 +1169,8 @@ class ImageGeneratorPlugin(Star):
         """
         if error := self._register_user(event):
             return [Plain(error)]
+        if not getattr(self, "audio_conf", {}).get("enabled", True):
+            return [Plain("音频生成功能已关闭。")]
         parts = argument.split()
         if not parts:
             return [
@@ -1428,10 +1498,11 @@ class ImageGeneratorPlugin(Star):
                                 collection["images"]
                                 or collection["audios"]
                                 or collection["videos"]
+                                or collection.get("files")
                             ),
                         )
-                        collection["settings_menu"] = mapping
                         await self._send_settings_menu(event, sections)
+                        collection["settings_menu"] = mapping
                         return []
                     except (VideoError, ValueError, TypeError) as exc:
                         return [
@@ -1465,6 +1536,7 @@ class ImageGeneratorPlugin(Star):
                                         collection["images"]
                                         or collection["audios"]
                                         or collection["videos"]
+                                        or collection.get("files")
                                     ),
                                 )
                                 collection["parameters"] = chosen
@@ -1487,6 +1559,8 @@ class ImageGeneratorPlugin(Star):
                                 )
                             ]
                 selecting_type = kind == "audio" and bool(collection["type_choices"])
+                prev_audio_type = collection["audio_type"]
+                prev_type_choices = list(collection["type_choices"])
                 if selecting_type:
                     choice = raw.strip()
                     if choice not in collection["type_choices"]:
@@ -1659,6 +1733,9 @@ class ImageGeneratorPlugin(Star):
                             options=options,
                         )
                 except (VideoError, OSError, ValueError, TypeError) as exc:
+                    if selecting_type:
+                        collection["audio_type"] = prev_audio_type
+                        collection["type_choices"] = prev_type_choices
                     return [
                         Plain(
                             friendly_generation_error(
@@ -1796,6 +1873,7 @@ class ImageGeneratorPlugin(Star):
     ) -> list[Any]:
         """Deliver generated files, optional previews, fallback links, and text summary."""
         attempts = media_attempts(self.file_conf, "file")
+        sent_files: list[str] = []
         failed_files: list[str] = []
         for out_path in result.paths:
             sent = False
@@ -1818,7 +1896,9 @@ class ImageGeneratorPlugin(Star):
                     )
                     if attempt + 1 < attempts:
                         await asyncio.sleep(min(1.0 * (attempt + 1), 3.0))
-            if not sent:
+            if sent:
+                sent_files.append(out_path.name)
+            else:
                 failed_files.append(out_path.name)
 
         for preview in result.preview_paths:
@@ -1829,8 +1909,29 @@ class ImageGeneratorPlugin(Star):
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Preview image delivery failed: %s", exc)
 
+        if tool_call:
+            delivery = (
+                "sent"
+                if sent_files
+                else ("fallback" if result.fallback_urls else "text_only")
+            )
+            payload: dict[str, Any] = {
+                "status": "completed",
+                "media_type": "file",
+                "delivery": delivery,
+            }
+            if sent_files:
+                payload["files"] = sent_files
+            if failed_files:
+                payload["failed_files"] = failed_files
+            if result.fallback_urls:
+                payload["fallback_urls"] = list(result.fallback_urls)
+            if result.text:
+                payload["text"] = result.text[:4000]
+            return [Plain(json.dumps(payload, ensure_ascii=False))]
+
         notes: list[str] = []
-        if result.text and not tool_call:
+        if result.text:
             notes.append(result.text)
         if result.fallback_urls:
             notes.append(
@@ -1839,20 +1940,18 @@ class ImageGeneratorPlugin(Star):
             )
         if failed_files:
             notes.append("以下文件发送失败，请联系管理员查看日志：" + "、".join(failed_files))
-        if self.file_conf.get("show_model_info", False) and not tool_call:
+        if self.file_conf.get("show_model_info", False):
             notes.append(
                 f"工具模式：{FILE_TOOL_MODE_LABELS.get(result.tool_mode, result.tool_mode)} | 模型：{result.model}"
             )
 
         if notes:
             summary = "\n\n".join(part for part in notes if part.strip())
-            if not tool_call:
-                try:
-                    await event.send(event.chain_result([Plain(summary)]))
-                    return []
-                except Exception:  # noqa: BLE001
-                    return [Plain(summary)]
-            return [Plain(summary)]
+            try:
+                await event.send(event.chain_result([Plain(summary)]))
+                return []
+            except Exception:  # noqa: BLE001
+                return [Plain(summary)]
         return []
 
     async def _generate_audio(
@@ -1895,6 +1994,14 @@ class ImageGeneratorPlugin(Star):
                 else None,
             )
         except AudioDownloadError as exc:
+            if getattr(exc, "url", ""):
+                self._set_completed_media_units(event, 1)
+                try:
+                    await self.data_mgr.record_usage(
+                        event.get_sender_id(), event.get_group_id(), "audio"
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug("Could not record fallback audio usage")
             return self._audio_fallback(exc.url)
         except (VideoError, aiohttp.ClientError, OSError, ValueError) as exc:
             logger.warning("Audio generation failed: %s", exc)
@@ -2054,6 +2161,14 @@ class ImageGeneratorPlugin(Star):
             )
         except VideoDownloadError as exc:
             logger.warning("视频本地下载失败，准备使用公网链接回退：%s", exc)
+            if getattr(exc, "url", ""):
+                self._set_completed_media_units(event, 1)
+                try:
+                    await self.data_mgr.record_usage(
+                        event.get_sender_id(), event.get_group_id(), "video"
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug("Could not record fallback video usage")
             if dispatch_result:
                 return await self._deliver_video_fallback(
                     event,
@@ -2274,14 +2389,19 @@ class ImageGeneratorPlugin(Star):
             yield "视频插件正在重载，请稍后再试。"
             return
         uid = self._tool_cooldown_key(event, "video")
-        cooldown = max(0, int(self.video_conf.get("llm_cooldown_seconds", 60)))
+        cooldown = self._safe_int(self.video_conf.get("llm_cooldown_seconds", 60), 60, 0)
         claimed_at = monotonic()
         elapsed = claimed_at - self._llm_last_call.get(uid, float("-inf"))
         if elapsed < cooldown:
             yield f"视频工具冷却中，请 {int(cooldown - elapsed) + 1} 秒后再试。"
             return
+        key = self._video_session_key(event)
+        if key in self._video_busy:
+            yield "已有生成任务正在运行，请等待结果。"
+            return
         # Reserve before any media I/O so concurrent calls cannot both pass.
         self._llm_last_call[uid] = claimed_at
+        self._video_busy.add(key)
         task = asyncio.current_task()
         self._video_generation_tasks.add(task)
         try:
@@ -2350,6 +2470,7 @@ class ImageGeneratorPlugin(Star):
             else:
                 yield '{"status":"completed","media_type":"video","delivery":"sent"}'
         finally:
+            self._video_busy.discard(key)
             self._video_generation_tasks.discard(task)
 
     @filter.command("生文件", alias={"生成文件", "文件"}, prefix_optional=False)
@@ -2421,6 +2542,9 @@ class ImageGeneratorPlugin(Star):
         tool_mode: str = "",
         word_theme: str = "",
         enable_preview: bool | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        max_tokens: int | None = None,
         use_message_media: bool = True,
     ):
         """生成、编辑、分析或转换办公文件（Word、Excel、PPT、PDF、Markdown、CSV、JSON 等）。
@@ -2434,6 +2558,9 @@ class ImageGeneratorPlugin(Star):
             tool_mode(string): 可选工具模式：builtin（模型内置沙盒工具）或 local（本地 Office/PDF 工具）；留空使用管理员配置。
             word_theme(string): 可选 Word 排版风格：default、modern、academic、executive。
             enable_preview(boolean): 可选，生成 PDF/Office 后是否附带首页预览图；省略继承配置。
+            temperature(number): 可选采样随机性（0-2）。
+            top_p(number): 可选核采样概率（0-1）。
+            max_tokens(number): 可选最大输出 token 数。
             use_message_media(boolean): 是否读取当前及引用消息中的文件和图片，默认 true。
         """
         self._set_completed_media_units(event, 0)
@@ -2449,7 +2576,7 @@ class ImageGeneratorPlugin(Star):
             yield "插件正在重载，请稍后再试。"
             return
         cooldown_key = self._tool_cooldown_key(event, "file")
-        cooldown = max(0, int(self.file_conf.get("llm_cooldown_seconds", 60)))
+        cooldown = self._safe_int(self.file_conf.get("llm_cooldown_seconds", 60), 60, 0)
         if (
             monotonic() - self._llm_last_call.get(cooldown_key, float("-inf"))
             < cooldown
@@ -2472,20 +2599,27 @@ class ImageGeneratorPlugin(Star):
                         event,
                         self.img_mgr,
                         ignore_id=self._bot_id(event),
-                        max_file_size_mb=int(
-                            self.file_conf.get("max_file_size_mb", 20) or 20
+                        max_file_size_mb=self._safe_int(
+                            self.file_conf.get("max_file_size_mb", 20), 20, 1
                         ),
-                        timeout=int(self.file_conf.get("timeout", 120) or 120),
+                        timeout=self._safe_int(
+                            self.file_conf.get("timeout", 120), 120, 10
+                        ),
                     )
                 else:
                     files, images = [], []
                 options = parse_file_materials([prompt], target_format, tool_mode)
                 options.parameters = supplied(
                     {
-                        "tool_mode": tool_mode,
-                        "target_format": target_format if target_format != "auto" else "",
+                        "tool_mode": options.tool_mode,
+                        "target_format": options.target_format
+                        if options.target_format != "auto"
+                        else "",
                         "word_theme": word_theme,
                         "enable_preview": enable_preview,
+                        "temperature": temperature,
+                        "top_p": top_p,
+                        "max_tokens": max_tokens,
                     }
                 )
                 self._refresh_model_capabilities()
@@ -2629,7 +2763,7 @@ class ImageGeneratorPlugin(Star):
             yield "音频插件正在重载，请稍后再试。"
             return
         cooldown_key = self._tool_cooldown_key(event, "audio")
-        cooldown = max(0, int(self.audio_conf.get("llm_cooldown_seconds", 60)))
+        cooldown = self._safe_int(self.audio_conf.get("llm_cooldown_seconds", 60), 60, 0)
         if (
             monotonic() - self._llm_last_call.get(cooldown_key, float("-inf"))
             < cooldown
@@ -2738,7 +2872,7 @@ class ImageGeneratorPlugin(Star):
             return
 
         uid = self._tool_cooldown_key(event, "image")
-        cooldown = max(0, int(self.conf.get("llm_cooldown_seconds", 60) or 0))
+        cooldown = self._safe_int(self.conf.get("llm_cooldown_seconds", 60), 60, 0)
         now = monotonic()
         if cooldown:
             elapsed = now - self._llm_last_call.get(uid, float("-inf"))
@@ -2800,7 +2934,15 @@ class ImageGeneratorPlugin(Star):
         # still goes through _generate -> billed_call with the original rules.
         calls = 1
         split_count = False
-        if type(n) is int and 1 <= n <= 10:
+        if (
+            isinstance(n, (int, float))
+            and not isinstance(n, bool)
+            and math.isfinite(n)
+            and float(n).is_integer()
+            and 1 <= int(n) <= 10
+        ):
+            n_int = int(n)
+            image_options["n"] = n_int
             try:
                 effective = select_image_route(
                     self.conf, images, str(self.conf.get("model") or "nano-banana")
@@ -2812,10 +2954,10 @@ class ImageGeneratorPlugin(Star):
                 return
             try:
                 validate_options(
-                    "image", effective, {"n": n}, has_reference=bool(images)
+                    "image", effective, {"n": n_int}, has_reference=bool(images)
                 )
             except VideoError:
-                calls, split_count = n, True
+                calls, split_count = n_int, True
                 image_options["n"] = None
         completed = 0
         result = []

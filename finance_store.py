@@ -345,15 +345,18 @@ class FinanceStore:
             raise BillingError("额度调整方式只能为覆盖余额、增加额度或减少额度。")
         try:
             numbers = [Decimal(str(value)) for value in (expected, amount)]
+            max_amount = Decimal(LIMIT) / Decimal(SCALE)
             if any(
                 not n.is_finite()
+                or abs(n) > max_amount
+                or (n != 0 and abs(n) < Decimal("1e-6"))
                 or abs(n * SCALE) > LIMIT
                 or n * SCALE != (n * SCALE).to_integral_value()
                 for n in numbers
             ):
                 raise ValueError
             old, requested = [int(n * SCALE) for n in numbers]
-        except (ValueError, InvalidOperation, TypeError) as exc:
+        except (ValueError, ArithmeticError, TypeError) as exc:
             raise BillingError("余额须为有限数字，最多六位小数。") from exc
         if mode != "set" and requested <= 0:
             raise BillingError("增加或减少的额度必须大于 0。")

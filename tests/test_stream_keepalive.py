@@ -242,9 +242,9 @@ class KeepaliveTest(unittest.IsolatedAsyncioTestCase):
             response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await response.prepare(request)
             try:
-                for _ in range(30):
+                for _ in range(40):
                     await response.write(b": keep-alive\n\n")
-                    await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.02)
             except (ConnectionResetError, aiohttp.ClientConnectionError):
                 pass
             return response

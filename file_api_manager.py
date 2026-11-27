@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import mimetypes
 import re
 import shutil
@@ -12,7 +13,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 from astrbot.api import logger
@@ -26,7 +27,13 @@ from .file_router import (
     FileOptions,
     select_file_route,
 )
-from .utils import concise_error_detail
+from .utils import (
+    UnsafeUrlError,
+    concise_error_detail,
+    ensure_safe_artifact_url,
+    read_api_response,
+    redact_url_for_log,
+)
 from .video_api_manager import VideoApiManager, VideoHttpError
 from .video_router import VideoError
 
@@ -35,7 +42,7 @@ _MARKDOWN_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 _DATA_URL_RE = re.compile(
-    r"data:([a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+)(?:;[^;,]+)*;base64,([A-Za-z0-9+/=\s]+)",
+    r"data:([a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+)(?:;[^;,\s]+)*;base64,([A-Za-z0-9+/=]+)",
     re.IGNORECASE,
 )
 _DOWNLOADABLE_EXTS = {
@@ -85,6 +92,12 @@ class FileResult:
         return self.paths[0] if self.paths else None
 
 
+def _safe_nonneg_int(val: Any) -> int | None:
+    if type(val) in (int, float) and math.isfinite(val) and 0 <= val <= 1e12:
+        return int(val)
+    return None
+
+
 @dataclass
 class _UsageAccumulator:
     """Sum upstream token usage across single or multi-turn tool-calling loops."""
@@ -94,11 +107,25 @@ class _UsageAccumulator:
     total_tokens: int = 0
     cached_tokens: int = 0
     cache_creation_tokens: int = 0
+    input_image_tokens: int = 0
+    input_audio_tokens: int = 0
+    output_image_tokens: int = 0
+    output_audio_tokens: int = 0
+    cached_image_tokens: int = 0
+    has_input: bool = False
+    has_output: bool = False
+    has_total: bool = False
     has_usage: bool = False
+    task_id: str = ""
 
     def add_response(self, data: dict[str, Any]) -> None:
         if not isinstance(data, dict):
             return
+        if not self.task_id:
+            resp_obj = data.get("response") if isinstance(data.get("response"), dict) else {}
+            tid = str(data.get("id") or resp_obj.get("id") or data.get("responseId") or "").strip()
+            if tid:
+                self.task_id = tid
         usage = (
             data.get("usage")
             or data.get("usageMetadata")
@@ -110,29 +137,31 @@ class _UsageAccumulator:
             return
         inp = next(
             (
-                int(usage[k])
+                v
                 for k in ("input_tokens", "prompt_tokens", "promptTokenCount")
-                if isinstance(usage.get(k), (int, float)) and usage[k] >= 0
+                if (v := _safe_nonneg_int(usage.get(k))) is not None
             ),
             None,
         )
         out = next(
             (
-                int(usage[k])
+                v
                 for k in ("output_tokens", "completion_tokens", "candidatesTokenCount")
-                if isinstance(usage.get(k), (int, float)) and usage[k] >= 0
+                if (v := _safe_nonneg_int(usage.get(k))) is not None
             ),
             None,
         )
-        if "candidatesTokenCount" in usage and isinstance(
-            usage.get("thoughtsTokenCount"), (int, float)
-        ):
-            out = int(usage["candidatesTokenCount"]) + int(usage["thoughtsTokenCount"])
+        cand = _safe_nonneg_int(usage.get("candidatesTokenCount"))
+        thoughts = _safe_nonneg_int(usage.get("thoughtsTokenCount"))
+        if cand is not None and thoughts is not None:
+            out = cand + thoughts
+        elif out is None and thoughts is not None:
+            out = thoughts
         tot = next(
             (
-                int(usage[k])
+                v
                 for k in ("total_tokens", "totalTokenCount")
-                if isinstance(usage.get(k), (int, float)) and usage[k] >= 0
+                if (v := _safe_nonneg_int(usage.get(k))) is not None
             ),
             None,
         )
@@ -140,12 +169,16 @@ class _UsageAccumulator:
             return
         self.has_usage = True
         if inp is not None:
+            self.has_input = True
             self.input_tokens += inp
         if out is not None:
+            self.has_output = True
             self.output_tokens += out
         if tot is not None:
+            self.has_total = True
             self.total_tokens += tot
         elif inp is not None or out is not None:
+            self.has_total = True
             self.total_tokens += (inp or 0) + (out or 0)
 
         in_details = (
@@ -153,28 +186,73 @@ class _UsageAccumulator:
             or usage.get("prompt_tokens_details")
             or {}
         )
-        if isinstance(in_details, dict) and isinstance(
-            in_details.get("cached_tokens"), (int, float)
-        ):
-            self.cached_tokens += int(in_details["cached_tokens"])
-        elif isinstance(usage.get("cachedContentTokenCount"), (int, float)):
-            self.cached_tokens += int(usage["cachedContentTokenCount"])
-        if isinstance(usage.get("cache_creation_input_tokens"), (int, float)):
-            self.cache_creation_tokens += int(usage["cache_creation_input_tokens"])
+        if isinstance(in_details, dict):
+            if (v := _safe_nonneg_int(in_details.get("cached_tokens"))) is not None:
+                self.cached_tokens += v
+            if (v := _safe_nonneg_int(in_details.get("image_tokens"))) is not None:
+                self.input_image_tokens += v
+            if (v := _safe_nonneg_int(in_details.get("audio_tokens"))) is not None:
+                self.input_audio_tokens += v
+            cached_det = in_details.get("cached_tokens_details")
+            if isinstance(cached_det, dict):
+                if (v := _safe_nonneg_int(cached_det.get("image_tokens"))) is not None:
+                    self.cached_image_tokens += v
+        elif (v := _safe_nonneg_int(usage.get("cachedContentTokenCount"))) is not None:
+            self.cached_tokens += v
+        if (v := _safe_nonneg_int(usage.get("cache_creation_input_tokens"))) is not None:
+            self.cache_creation_tokens += v
+
+        out_details = (
+            usage.get("output_tokens_details")
+            or usage.get("completion_tokens_details")
+            or {}
+        )
+        if isinstance(out_details, dict):
+            if (v := _safe_nonneg_int(out_details.get("image_tokens"))) is not None:
+                self.output_image_tokens += v
+            if (v := _safe_nonneg_int(out_details.get("audio_tokens"))) is not None:
+                self.output_audio_tokens += v
 
     def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if self.task_id:
+            payload["id"] = self.task_id
         if not self.has_usage:
-            return {}
-        usage: dict[str, Any] = {
-            "input_tokens": self.input_tokens,
-            "output_tokens": self.output_tokens,
-            "total_tokens": self.total_tokens or (self.input_tokens + self.output_tokens),
-        }
+            return payload
+        usage: dict[str, Any] = {}
+        if self.has_input:
+            usage["input_tokens"] = self.input_tokens
+        if self.has_output:
+            usage["output_tokens"] = self.output_tokens
+        if self.has_total:
+            usage["total_tokens"] = self.total_tokens
+        elif self.has_input and self.has_output:
+            usage["total_tokens"] = self.input_tokens + self.output_tokens
+
+        in_det: dict[str, Any] = {}
         if self.cached_tokens:
-            usage["input_tokens_details"] = {"cached_tokens": self.cached_tokens}
+            in_det["cached_tokens"] = self.cached_tokens
+        if self.input_image_tokens:
+            in_det["image_tokens"] = self.input_image_tokens
+        if self.input_audio_tokens:
+            in_det["audio_tokens"] = self.input_audio_tokens
+        if self.cached_image_tokens:
+            in_det["cached_tokens_details"] = {"image_tokens": self.cached_image_tokens}
+        if in_det:
+            usage["input_tokens_details"] = in_det
+
+        out_det: dict[str, Any] = {}
+        if self.output_image_tokens:
+            out_det["image_tokens"] = self.output_image_tokens
+        if self.output_audio_tokens:
+            out_det["audio_tokens"] = self.output_audio_tokens
+        if out_det:
+            usage["output_tokens_details"] = out_det
+
         if self.cache_creation_tokens:
             usage["cache_creation_input_tokens"] = self.cache_creation_tokens
-        return {"usage": usage}
+        payload["usage"] = usage
+        return payload
 
 
 def _ext_from_mime(mime: str) -> str:
@@ -291,33 +369,43 @@ class FileApiManager(VideoApiManager):
         task_id = uuid.uuid4().hex[:12]
         task_dir = self.data_dir / f"task_{task_id}"
         task_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            direct = effective.get("_direct_local_conversion")
+            if direct:
+                toolbox = FileLocalToolbox(task_dir, effective, files, images)
+                try:
+                    direction, target = direct
+                    outputs, summary = await toolbox.run_direct_conversion(direction, target)
+                    previews = await toolbox.generate_previews(outputs)
+                    return FileResult(
+                        paths=tuple(outputs),
+                        preview_paths=tuple(previews),
+                        text=summary,
+                        model="local-direct",
+                        tool_mode="local",
+                        task_id=task_id,
+                        direct_local=True,
+                        completed=True,
+                    )
+                finally:
+                    toolbox.close()
 
-        direct = effective.get("_direct_local_conversion")
-        if direct:
-            toolbox = FileLocalToolbox(task_dir, effective, files, images)
-            try:
-                direction, target = direct
-                outputs, summary = await toolbox.run_direct_conversion(direction, target)
-                previews = await toolbox.generate_previews(outputs)
-                return FileResult(
-                    paths=tuple(outputs),
-                    preview_paths=tuple(previews),
-                    text=summary,
-                    model="local-direct",
-                    tool_mode="local",
+            key = await self.get_key()
+            if not key:
+                raise VideoError("请先在「生文件设置」中配置 API Keys。")
+
+            if tool_mode == "builtin":
+                return await self._run_builtin_mode(
                     task_id=task_id,
-                    direct_local=True,
-                    completed=True,
+                    task_dir=task_dir,
+                    effective=effective,
+                    key=key,
+                    options=options,
+                    files=files,
+                    images=images,
                 )
-            finally:
-                toolbox.close()
 
-        key = await self.get_key()
-        if not key:
-            raise VideoError("请先在「生文件设置」中配置 API Keys。")
-
-        if tool_mode == "builtin":
-            return await self._run_builtin_mode(
+            return await self._run_local_tool_mode(
                 task_id=task_id,
                 task_dir=task_dir,
                 effective=effective,
@@ -326,16 +414,9 @@ class FileApiManager(VideoApiManager):
                 files=files,
                 images=images,
             )
-
-        return await self._run_local_tool_mode(
-            task_id=task_id,
-            task_dir=task_dir,
-            effective=effective,
-            key=key,
-            options=options,
-            files=files,
-            images=images,
-        )
+        except BaseException:
+            shutil.rmtree(task_dir, ignore_errors=True)
+            raise
 
     async def _post_model_json(
         self,
@@ -364,10 +445,16 @@ class FileApiManager(VideoApiManager):
             json=body,
             headers=headers,
             proxy=proxy,
+            allow_redirects=False,
             timeout=aiohttp.ClientTimeout(total=timeout_sec),
         ) as response:
             track(status=response.status)
-            raw_text = await response.text()
+            if 300 <= response.status < 400:
+                raise VideoHttpError(
+                    f"生文件接口返回意外重定向（HTTP {response.status}），请检查接口地址配置。",
+                    response.status,
+                )
+            raw_text = await read_api_response(response)
             if response.status >= 400:
                 detail = concise_error_detail(raw_text.replace(key, "[redacted]"))
                 raise VideoHttpError(
@@ -375,7 +462,8 @@ class FileApiManager(VideoApiManager):
                     response.status,
                 )
             content_type = str(response.headers.get("Content-Type") or "").lower()
-            if "text/event-stream" in content_type or raw_text.lstrip().startswith("data:"):
+            stripped = raw_text.lstrip()
+            if "text/event-stream" in content_type or stripped.startswith(("data:", "event:")):
                 return self._parse_sse_response(mode, raw_text)
             try:
                 data = json.loads(raw_text)
@@ -409,25 +497,50 @@ class FileApiManager(VideoApiManager):
             raise VideoError("流式响应未返回有效内容。")
 
         if mode == "openai_response":
+            delta_texts: list[str] = []
+            for obj in chunks:
+                etype = str(obj.get("type") or "")
+                if etype == "response.output_text.delta" and isinstance(obj.get("delta"), str):
+                    delta_texts.append(obj["delta"])
+                elif etype in {"error", "response.failed"}:
+                    err = obj.get("error") or (obj.get("response") or {}).get("error") or obj
+                    raise VideoError(f"生文件流式接口返回错误：{concise_error_detail(err)}")
             for obj in reversed(chunks):
                 if isinstance(obj.get("response"), dict) and obj.get("type") in {
                     "response.completed",
                     "response.incomplete",
                 }:
                     return obj["response"]
+            if delta_texts:
+                return {"output_text": "".join(delta_texts)}
             return chunks[-1]
 
         if mode == "gemini_official":
             parts: list[dict[str, Any]] = []
             usage = None
+            resp_id = ""
             for obj in chunks:
+                resp_id = resp_id or str(obj.get("responseId") or obj.get("id") or "")
                 if isinstance(obj.get("usageMetadata"), dict):
                     usage = obj["usageMetadata"]
                 for cand in obj.get("candidates") or []:
                     for part in (cand.get("content") or {}).get("parts") or []:
-                        if isinstance(part, dict):
-                            parts.append(part)
+                        if not isinstance(part, dict):
+                            continue
+                        if (
+                            isinstance(part.get("text"), str)
+                            and not part.get("thought")
+                            and parts
+                            and isinstance(parts[-1].get("text"), str)
+                            and not parts[-1].get("thought")
+                            and len(parts[-1]) == 1
+                            and len(part) == 1
+                        ):
+                            parts[-1]["text"] += part["text"]
+                        else:
+                            parts.append(dict(part))
             return {
+                **({"responseId": resp_id} if resp_id else {}),
                 "candidates": [{"content": {"role": "model", "parts": parts}}],
                 **({"usageMetadata": usage} if usage else {}),
             }
@@ -668,7 +781,7 @@ class FileApiManager(VideoApiManager):
             outputs_dir=outputs_dir,
             effective=effective,
         )
-        if not saved_paths and not text.strip():
+        if not saved_paths and not fallback_urls and not text.strip():
             track(state="failed")
             raise VideoError("模型未返回任何文件或文本结果，请检查模型配置或重试。")
 
@@ -812,12 +925,14 @@ class FileApiManager(VideoApiManager):
                                 else:
                                     collect_file_dict(entry)
 
-        full_text = "\n".join(c for c in text_chunks if c).strip()
+        full_text = "".join(c for c in text_chunks if c).strip()
 
-        # Scan markdown links and data URLs inside text
+        # Scan markdown links and bare data URLs inside text
+        seen_data_urls: set[str] = set()
         for match in _MARKDOWN_LINK_RE.finditer(full_text):
             label, href = match.group(1).strip(), match.group(2).strip()
             if href.startswith("data:"):
+                seen_data_urls.add(href)
                 decoded = self._decode_inline_data(href, "")
                 if decoded is not None:
                     raw, mime = decoded
@@ -826,6 +941,16 @@ class FileApiManager(VideoApiManager):
                 href, label
             ):
                 remote_items.append((label, href))
+
+        for match in _DATA_URL_RE.finditer(full_text):
+            raw_data_url = match.group(0)
+            if raw_data_url in seen_data_urls:
+                continue
+            seen_data_urls.add(raw_data_url)
+            decoded = self._decode_inline_data(raw_data_url, match.group(1))
+            if decoded is not None:
+                raw, mime = decoded
+                inline_items.append(("", mime, raw))
 
         # Clean giant raw data URLs from user-facing text summary
         cleaned_text = _DATA_URL_RE.sub("[已附带生成文件]", full_text).strip()
@@ -862,9 +987,12 @@ class FileApiManager(VideoApiManager):
             if remote_url in seen_urls:
                 continue
             seen_urls.add(remote_url)
-            downloaded = await self._download_artifact(
-                remote_url, effective, max_bytes=max_bytes
-            )
+            try:
+                downloaded = await self._download_artifact(
+                    remote_url, effective, max_bytes=max_bytes
+                )
+            except UnsafeUrlError:
+                continue
             if downloaded is None:
                 fallback_urls.append(remote_url)
                 continue
@@ -909,34 +1037,60 @@ class FileApiManager(VideoApiManager):
         self, url: str, effective: dict, *, max_bytes: int
     ) -> tuple[bytes, str] | None:
         attempts = media_attempts(effective, "file")
-        proxy = self._get_request_proxy(
-            url,
-            effective.get("proxy_url") if effective.get("use_proxy") else None,
-        )
         timeout_sec = max(15, int(effective.get("timeout", 120) or 120))
+        base_host = (urlsplit(str(effective.get("base_url") or "")).hostname or "").lower()
+        use_proxy = effective.get("proxy_url") if effective.get("use_proxy") else None
         session = await self._get_session()
+
         for attempt in range(attempts):
             try:
-                async with session.get(
-                    url,
-                    proxy=proxy,
-                    timeout=aiohttp.ClientTimeout(total=timeout_sec),
-                ) as resp:
-                    if resp.status >= 400:
-                        raise aiohttp.ClientError(f"HTTP {resp.status}")
-                    buf = bytearray()
-                    async for chunk in resp.content.iter_chunked(65536):
-                        buf.extend(chunk)
-                        if len(buf) > max_bytes:
-                            raise VideoError("返回文件超过大小上限。")
-                    mime = str(resp.headers.get("Content-Type") or "").split(";", 1)[0]
-                    return bytes(buf), mime
+                current = url
+                ensure_safe_artifact_url(current, base_host)
+                for _hop in range(6):
+                    hop_proxy = self._get_request_proxy(current, use_proxy)
+                    async with session.get(
+                        current,
+                        proxy=hop_proxy,
+                        allow_redirects=False,
+                        timeout=aiohttp.ClientTimeout(total=timeout_sec),
+                    ) as resp:
+                        if resp.status in {301, 302, 303, 307, 308}:
+                            loc = resp.headers.get("Location")
+                            if not loc:
+                                raise aiohttp.ClientError("重定向缺少 Location")
+                            current = urljoin(current, loc)
+                            ensure_safe_artifact_url(current, base_host)
+                            continue
+                        if resp.status >= 400:
+                            raise aiohttp.ClientError(f"HTTP {resp.status}")
+                        buf = bytearray()
+                        async for chunk in resp.content.iter_chunked(65536):
+                            buf.extend(chunk)
+                            if len(buf) > max_bytes:
+                                raise VideoError("返回文件超过大小上限。")
+                        mime = str(resp.headers.get("Content-Type") or "").split(";", 1)[0]
+                        return bytes(buf), mime
+                raise aiohttp.ClientError("重定向次数过多")
+            except UnsafeUrlError as exc:
+                logger.warning(
+                    "Artifact download blocked for %s: %s",
+                    redact_url_for_log(url)[:120],
+                    exc,
+                )
+                raise
+            except VideoError as exc:
+                logger.warning(
+                    "Artifact download rejected for %s: %s",
+                    redact_url_for_log(url)[:120],
+                    exc,
+                )
+                return None
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Artifact download failed (attempt %d/%d) for %s: %s",
                     attempt + 1,
                     attempts,
-                    url[:120],
+                    redact_url_for_log(url)[:120],
                     exc,
                 )
                 if attempt + 1 < attempts:
@@ -977,15 +1131,15 @@ class FileApiManager(VideoApiManager):
 
             if mode == "gemini_official":
                 final_text = await self._loop_gemini_tools(
-                    url, effective, key, system_prompt, user_prompt, schemas, toolbox, max_turns, acc
+                    url, effective, key, system_prompt, user_prompt, images, schemas, toolbox, max_turns, acc
                 )
             elif mode == "openai_response":
                 final_text = await self._loop_openai_responses_tools(
-                    url, effective, key, system_prompt, user_prompt, schemas, toolbox, max_turns, acc
+                    url, effective, key, system_prompt, user_prompt, images, schemas, toolbox, max_turns, acc
                 )
             else:
                 final_text = await self._loop_openai_chat_tools(
-                    url, effective, key, system_prompt, user_prompt, schemas, toolbox, max_turns, acc
+                    url, effective, key, system_prompt, user_prompt, images, schemas, toolbox, max_turns, acc
                 )
 
             outputs = [p for p in toolbox.exported_paths if p.is_file()]
@@ -1014,14 +1168,29 @@ class FileApiManager(VideoApiManager):
         key: str,
         system_prompt: str,
         user_prompt: str,
+        images: list[bytes],
         schemas: list[dict[str, Any]],
         toolbox: FileLocalToolbox,
         max_turns: int,
         acc: _UsageAccumulator,
     ) -> str:
+        if images:
+            user_content: Any = [{"type": "text", "text": user_prompt}]
+            for img in images:
+                mime = _detect_image_mime(img)
+                user_content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime};base64,{base64.b64encode(img).decode('ascii')}"
+                        },
+                    }
+                )
+        else:
+            user_content = user_prompt
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
+            {"role": "user", "content": user_content},
         ]
         oai_tools = [
             {
@@ -1052,34 +1221,63 @@ class FileApiManager(VideoApiManager):
             if not choices:
                 break
             msg = choices[0].get("message") or {}
-            content = msg.get("content") or ""
+            content = msg.get("content")
             if isinstance(content, str) and content.strip():
                 last_text = content.strip()
-            tool_calls = msg.get("tool_calls") or []
-            if not tool_calls:
+            elif isinstance(content, list):
+                joined = "".join(
+                    p.get("text", "")
+                    for p in content
+                    if isinstance(p, dict) and isinstance(p.get("text"), str)
+                ).strip()
+                if joined:
+                    last_text = joined
+            raw_tool_calls = msg.get("tool_calls") or []
+            if not raw_tool_calls:
+                return last_text
+
+            normalized_calls: list[dict[str, Any]] = []
+            for tc in raw_tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                tc_copy = dict(tc)
+                if not tc_copy.get("id"):
+                    tc_copy["id"] = f"call_{uuid.uuid4().hex[:8]}"
+                normalized_calls.append(tc_copy)
+            if not normalized_calls:
                 return last_text
 
             messages.append(
                 {
                     "role": "assistant",
                     "content": content if isinstance(content, str) else "",
-                    "tool_calls": tool_calls,
+                    "tool_calls": normalized_calls,
                 }
             )
-            for tc in tool_calls:
-                call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
+            for tc in normalized_calls:
+                call_id = str(tc["id"])
                 fn = tc.get("function") or {}
                 name = str(fn.get("name") or "")
                 raw_args = fn.get("arguments", "{}")
+                parse_err = None
+                parsed_args: dict[str, Any] = {}
                 try:
-                    parsed_args = (
+                    loaded = (
                         json.loads(raw_args)
                         if isinstance(raw_args, str) and raw_args.strip()
                         else (raw_args if isinstance(raw_args, dict) else {})
                     )
-                except ValueError:
-                    parsed_args = {}
-                tool_out = await toolbox.execute_tool(name, parsed_args)
+                    if isinstance(loaded, dict):
+                        parsed_args = loaded
+                    else:
+                        parse_err = "工具参数必须是 JSON 对象。"
+                except ValueError as exc:
+                    parse_err = f"工具参数 JSON 解析失败：{exc}"
+                tool_out = (
+                    json.dumps({"ok": False, "error": parse_err}, ensure_ascii=False)
+                    if parse_err
+                    else await toolbox.execute_tool(name, parsed_args)
+                )
                 messages.append(
                     {
                         "role": "tool",
@@ -1096,14 +1294,22 @@ class FileApiManager(VideoApiManager):
         key: str,
         system_prompt: str,
         user_prompt: str,
+        images: list[bytes],
         schemas: list[dict[str, Any]],
         toolbox: FileLocalToolbox,
         max_turns: int,
         acc: _UsageAccumulator,
     ) -> str:
-        items: list[dict[str, Any]] = [
-            {"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}
-        ]
+        user_parts: list[dict[str, Any]] = [{"type": "input_text", "text": user_prompt}]
+        for img in images:
+            mime = _detect_image_mime(img)
+            user_parts.append(
+                {
+                    "type": "input_image",
+                    "image_url": f"data:{mime};base64,{base64.b64encode(img).decode('ascii')}",
+                }
+            )
+        items: list[dict[str, Any]] = [{"role": "user", "content": user_parts}]
         resp_tools = [
             {
                 "type": "function",
@@ -1133,31 +1339,51 @@ class FileApiManager(VideoApiManager):
             acc.add_response(data)
             outputs = data.get("output") or []
             calls = []
+            turn_items = []
+            turn_texts: list[str] = []
             for item in outputs:
                 if not isinstance(item, dict):
                     continue
-                if item.get("type") == "function_call":
+                itype = item.get("type")
+                if itype == "function_call":
                     calls.append(item)
-                elif item.get("type") == "message":
+                    turn_items.append(item)
+                elif itype == "reasoning":
+                    turn_items.append(item)
+                elif itype == "message":
                     for part in item.get("content") or []:
                         if isinstance(part, dict) and isinstance(part.get("text"), str):
-                            last_text = part["text"].strip() or last_text
+                            turn_texts.append(part["text"])
+            if turn_texts:
+                joined = "".join(turn_texts).strip()
+                if joined:
+                    last_text = joined
             if not calls:
                 return last_text
-            items.extend(calls)
+            items.extend(turn_items)
             for call in calls:
                 call_id = str(call.get("call_id") or call.get("id") or "")
                 name = str(call.get("name") or "")
                 raw_args = call.get("arguments", "{}")
+                parse_err = None
+                parsed_args: dict[str, Any] = {}
                 try:
-                    parsed_args = (
+                    loaded = (
                         json.loads(raw_args)
                         if isinstance(raw_args, str) and raw_args.strip()
                         else (raw_args if isinstance(raw_args, dict) else {})
                     )
-                except ValueError:
-                    parsed_args = {}
-                tool_out = await toolbox.execute_tool(name, parsed_args)
+                    if isinstance(loaded, dict):
+                        parsed_args = loaded
+                    else:
+                        parse_err = "工具参数必须是 JSON 对象。"
+                except ValueError as exc:
+                    parse_err = f"工具参数 JSON 解析失败：{exc}"
+                tool_out = (
+                    json.dumps({"ok": False, "error": parse_err}, ensure_ascii=False)
+                    if parse_err
+                    else await toolbox.execute_tool(name, parsed_args)
+                )
                 items.append(
                     {
                         "type": "function_call_output",
@@ -1174,22 +1400,33 @@ class FileApiManager(VideoApiManager):
         key: str,
         system_prompt: str,
         user_prompt: str,
+        images: list[bytes],
         schemas: list[dict[str, Any]],
         toolbox: FileLocalToolbox,
         max_turns: int,
         acc: _UsageAccumulator,
     ) -> str:
-        contents: list[dict[str, Any]] = [
-            {"role": "user", "parts": [{"text": user_prompt}]}
-        ]
-        declarations = [
-            {
+        first_parts: list[dict[str, Any]] = [{"text": user_prompt}]
+        for img in images:
+            first_parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": _detect_image_mime(img),
+                        "data": base64.b64encode(img).decode("ascii"),
+                    }
+                }
+            )
+        contents: list[dict[str, Any]] = [{"role": "user", "parts": first_parts}]
+        declarations = []
+        for t in schemas:
+            decl: dict[str, Any] = {
                 "name": t["name"],
                 "description": t["description"],
-                "parameters": t["parameters"],
             }
-            for t in schemas
-        ]
+            params = t.get("parameters") or {}
+            if params.get("properties"):
+                decl["parameters"] = params
+            declarations.append(decl)
         last_text = ""
         for _turn in range(max_turns):
             body: dict[str, Any] = {
@@ -1214,15 +1451,19 @@ class FileApiManager(VideoApiManager):
                 break
             model_parts = (cands[0].get("content") or {}).get("parts") or []
             calls = []
+            turn_texts: list[str] = []
             for part in model_parts:
                 if not isinstance(part, dict):
                     continue
                 if isinstance(part.get("text"), str) and not part.get("thought"):
-                    if part["text"].strip():
-                        last_text = part["text"].strip()
+                    turn_texts.append(part["text"])
                 fc = part.get("functionCall") or part.get("function_call")
                 if isinstance(fc, dict):
                     calls.append(fc)
+            if turn_texts:
+                joined = "".join(turn_texts).strip()
+                if joined:
+                    last_text = joined
             if not calls:
                 return last_text
             contents.append({"role": "model", "parts": model_parts})
@@ -1235,13 +1476,12 @@ class FileApiManager(VideoApiManager):
                     resp_obj = json.loads(tool_out)
                 except ValueError:
                     resp_obj = {"output": tool_out}
-                resp_parts.append(
-                    {
-                        "functionResponse": {
-                            "name": name,
-                            "response": resp_obj,
-                        }
-                    }
-                )
+                func_resp: dict[str, Any] = {
+                    "name": name,
+                    "response": resp_obj,
+                }
+                if fc.get("id"):
+                    func_resp["id"] = fc["id"]
+                resp_parts.append({"functionResponse": func_resp})
             contents.append({"role": "user", "parts": resp_parts})
         return last_text

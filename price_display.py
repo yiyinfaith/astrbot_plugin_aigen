@@ -46,6 +46,10 @@ def _specialize(node, facts):
         op in COMPARE
         and left[0] == right[0] == "literal"
         and type(left[1]) is type(right[1])
+        and (
+            op in {"==", "!="}
+            or isinstance(left[1], (Decimal, str))
+        )
     ):
         return ("literal", COMPARE[op](left[1], right[1]))
     if op in {"&&", "||"}:

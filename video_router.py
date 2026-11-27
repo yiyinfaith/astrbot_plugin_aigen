@@ -175,8 +175,16 @@ def parse_video_command(text: str | list[str]) -> VideoOptions:
         cursor = start + value_match.end()
         if name in {"image", "audio", "video"}:
             getattr(result, name + "s" if name != "audio" else "audios").append(value)
-        elif name in {"duration", "seed"}:
-            setattr(result, name, integer(value, name, 1 if name == "duration" else -1))
+        elif name == "duration":
+            try:
+                parsed_dur = float(str(value).strip())
+            except ValueError as exc:
+                raise VideoError("--duration 必须是正数。") from exc
+            if not (parsed_dur > 0 and parsed_dur != float("inf")):
+                raise VideoError("--duration 必须是正数。")
+            result.duration = int(parsed_dur) if parsed_dur.is_integer() else parsed_dur
+        elif name == "seed":
+            result.seed = integer(value, name, -1)
         else:
             setattr(
                 result,
@@ -292,7 +300,7 @@ def select_route(
     effective = {**config, **defaults, "_provided_parameters": dict(defaults)}
     if config.get("auto_route", True):
         label, default_model, default_long = ROUTES[route]
-        rules = config.get("routes", {})
+        rules = config.get("routes")
         if isinstance(rules, list):
             matches = [
                 item
@@ -304,8 +312,10 @@ def select_route(
             if not matches:
                 raise VideoError(f"请在自动路由模型中添加{label}路线；未提交收费任务。")
             rule = matches[0]
-        else:
+        elif isinstance(rules, dict):
             rule = rules.get(route, {})
+        else:
+            rule = {}
         short_model = str(rule.get("model", default_model) or "").strip()
         configured_long_model = rule.get("long_model", default_long)
         long_model = str(configured_long_model or "").strip()
@@ -315,7 +325,7 @@ def select_route(
         # no long model is configured, keep using the short model and its
         # interface even when the requested duration exceeds ten seconds.
         route_defaults = parameter_defaults(rule)
-        requested_seconds = overrides.get(
+        raw_requested_seconds = overrides.get(
             "duration",
             route_defaults.get(
                 "duration",
@@ -323,6 +333,10 @@ def select_route(
                 or parameter_defaults(config).get("duration", seconds),
             ),
         )
+        try:
+            requested_seconds = float(raw_requested_seconds or 0)
+        except (TypeError, ValueError) as exc:
+            raise VideoError("视频时长配置必须是数字。") from exc
         is_long_model = requested_seconds > 10 and bool(long_model)
         model = long_model if is_long_model else short_model
         if not model:
@@ -340,10 +354,12 @@ def select_route(
             if value:
                 effective[key] = value
         mode_key = "long_interface_mode" if is_long_model else "interface_mode"
-        mode = rule.get(mode_key, "inherit" if is_long_model else "minimax")
-        if mode == "inherit" and is_long_model:
-            mode = rule.get("interface_mode", "inherit")
-        if mode != "inherit":
+        mode = str(
+            rule.get(mode_key, "inherit" if is_long_model else "minimax") or ""
+        ).strip()
+        if mode in {"", "inherit"} and is_long_model:
+            mode = str(rule.get("interface_mode", "inherit") or "").strip()
+        if mode not in {"", "inherit"}:
             effective["interface_mode"] = mode
         for key in ("resolution", "aspect_ratio"):
             value = rule.get(

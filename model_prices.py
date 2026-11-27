@@ -37,6 +37,7 @@ LABELS = {
     "aspect_ratio": "比例",
     "voice": "音色",
     "media": "媒体类型",
+    "files": "输入文件数",
 }
 
 
@@ -114,9 +115,17 @@ def _validate(node, fixed_scale=Decimal(1)):
             require(left, "boolean")
             require(right, "boolean")
             return "boolean", UNKNOWN
-        if op in {"==", "!=", "<", "<=", ">", ">="}:
+        if op in {"==", "!="}:
             if left[0] != right[0] and not {"any", "nil"} & {left[0], right[0]}:
                 raise BillingError("比较的类型不一致。")
+            return "boolean", UNKNOWN
+        if op in {"<", "<=", ">", ">="}:
+            if (
+                left[0] in {"nil", "boolean"}
+                or right[0] in {"nil", "boolean"}
+                or (left[0] != right[0] and "any" not in {left[0], right[0]})
+            ):
+                raise BillingError("大小比较仅支持相同类型的数字或文字。")
             return "boolean", UNKNOWN
         require(left, "number")
         require(right, "number")
@@ -337,7 +346,7 @@ def _number(value):
     if not value:
         return "0"
     # A short exponent must not expand into megabytes of zeros in a preview.
-    if value and value.adjusted() < -18:
+    if value and (value.adjusted() < -18 or value.adjusted() > 18):
         return str(value)
     text = format(value, "f")
     return text.rstrip("0").rstrip(".") if "." in text else text
@@ -357,7 +366,8 @@ def _text(node):
         return f"{_text(node[1])} 时 {_text(node[2])}，否则 {_text(node[3])}"
     function, arguments = node[1:]
     if function in {"u", "param"}:
-        return LABELS.get(arguments[0][1], arguments[0][1])
+        key = str(arguments[0][1]).strip()
+        return LABELS.get(key, key)
     if function == "header":
         return "请求头条件"
     if function == "tier":
@@ -406,45 +416,65 @@ def _branches(node, conditions=(), *, structured=False):
     ]
 
 
+def _bound_linear(rates: dict[str, Decimal]) -> dict[str, Decimal]:
+    for val in rates.values():
+        if not val.is_finite() or abs(val) > Decimal("1e18"):
+            raise ValueError("Linear coefficient overflow")
+    return rates
+
+
 def _linear(node, fixed_scale):
     """Extract a complete linear fee; never guess coefficients of other shapes."""
     kind = node[0]
-    if kind == "literal" and isinstance(node[1], Decimal):
-        return {"": node[1]}
-    if kind == "variable":
-        return {node[1]: Decimal(1)}
-    if kind == "call":
-        name, args = node[1:]
-        if name == "tier":
-            return _linear(args[1], fixed_scale)
-        if name in {"u", "param"}:
-            return {args[0][1]: Decimal(1)}
-        if name == "fixed":
-            return {
-                key: value * fixed_scale
-                for key, value in _linear(args[0], fixed_scale).items()
-            }
-    if kind == "unary" and node[1] in {"+", "-"}:
-        return {
-            key: value * (-1 if node[1] == "-" else 1)
-            for key, value in _linear(node[2], fixed_scale).items()
-        }
-    if kind == "binary":
-        left, right = _linear(node[2], fixed_scale), _linear(node[3], fixed_scale)
-        if node[1] in {"+", "-"}:
-            result = dict(left)
-            for key, value in right.items():
-                result[key] = result.get(key, Decimal(0)) + value * (
-                    -1 if node[1] == "-" else 1
+    try:
+        if kind == "literal" and isinstance(node[1], Decimal):
+            return _bound_linear({"": node[1]})
+        if kind == "variable":
+            return {node[1]: Decimal(1)}
+        if kind == "call":
+            name, args = node[1:]
+            if name == "tier":
+                return _linear(args[1], fixed_scale)
+            if name in {"u", "param"}:
+                return {str(args[0][1]).strip(): Decimal(1)}
+            if name == "fixed":
+                return _bound_linear(
+                    {
+                        key: value * fixed_scale
+                        for key, value in _linear(args[0], fixed_scale).items()
+                    }
                 )
-            return result
-        if node[1] == "*":
-            if set(left) <= {""}:
-                return {key: value * left.get("", 0) for key, value in right.items()}
-            if set(right) <= {""}:
-                return {key: value * right.get("", 0) for key, value in left.items()}
-        if node[1] == "/" and set(right) == {""} and right[""]:
-            return {key: value / right[""] for key, value in left.items()}
+        if kind == "unary" and node[1] in {"+", "-"}:
+            return _bound_linear(
+                {
+                    key: value * (-1 if node[1] == "-" else 1)
+                    for key, value in _linear(node[2], fixed_scale).items()
+                }
+            )
+        if kind == "binary":
+            left, right = _linear(node[2], fixed_scale), _linear(node[3], fixed_scale)
+            if node[1] in {"+", "-"}:
+                result = dict(left)
+                for key, value in right.items():
+                    result[key] = result.get(key, Decimal(0)) + value * (
+                        -1 if node[1] == "-" else 1
+                    )
+                return _bound_linear(result)
+            if node[1] == "*":
+                if set(left) <= {""}:
+                    return _bound_linear(
+                        {key: value * left.get("", 0) for key, value in right.items()}
+                    )
+                if set(right) <= {""}:
+                    return _bound_linear(
+                        {key: value * right.get("", 0) for key, value in left.items()}
+                    )
+            if node[1] == "/" and set(right) == {""} and right[""]:
+                return _bound_linear(
+                    {key: value / right[""] for key, value in left.items()}
+                )
+    except ArithmeticError as exc:
+        raise ValueError("Linear coefficient overflow") from exc
     raise ValueError("Price is not linear")
 
 
@@ -483,7 +513,10 @@ def price_sections(rules) -> list[str]:
             for conditions, node in branches:
                 tier = (
                     str(node[2][0][1])
-                    if node[0] == "call" and node[1] == "tier"
+                    if node[0] == "call"
+                    and node[1] == "tier"
+                    and node[2]
+                    and node[2][0][0] == "literal"
                     else ""
                 )
                 heading = "；".join(conditions) or "默认"
@@ -522,12 +555,14 @@ def price_sections(rules) -> list[str]:
                             details.append(f"每次：{_number(value)}")
                         elif key == "image_count":
                             details.append(f"每张：{_number(value)}")
+                        elif key == "files":
+                            details.append(f"每份文件：{_number(value)}")
                         else:
                             raise ValueError(
                                 "Cannot display this usage as a known unit"
                             )
                     rows.append(heading + "\n" + ("\n".join(details) or "免费（0）"))
-                except ValueError:
+                except (ValueError, ArithmeticError):
                     suffix = (
                         "（计算结果按百万单位结算）" if expression.token_mode else ""
                     )

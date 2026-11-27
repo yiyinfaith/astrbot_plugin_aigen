@@ -271,16 +271,17 @@ const app = createApp({
     },
     async toggleLiquidGlass(value) {
       if (this.switchingGlass || value === this.liquidGlass) return;
+      const previous = this.liquidGlass;
       this.switchingGlass = true;
+      this.liquidGlass = value;
       this.error = "";
       try {
         await setLiquidGlass(value);
-        this.liquidGlass = value;
         await this.post("ui-settings", { liquid_glass: value });
         this.showNotice(value ? "已开启液态玻璃效果。" : "已切换为简洁样式。");
       } catch (error) {
-        await setLiquidGlass(!value).catch(() => {});
-        this.liquidGlass = !value;
+        await setLiquidGlass(previous).catch(() => {});
+        this.liquidGlass = previous;
         this.error = error.message || String(error);
       } finally {
         this.switchingGlass = false;
@@ -374,10 +375,9 @@ const app = createApp({
         this.priceRows = prices.rows;
         this.priceRevision = prices.revision;
         this.overview = overview;
-        this.selectPrice(
-          prices.rows.find((row) => row.model === selectedModel),
-          true,
-        );
+        const saved = prices.rows.find((row) => row.model === selectedModel) || prices.rows[0];
+        if (saved) this.selectPrice(saved, true);
+        else this.newPrice(true);
         this.showNotice("模型价格已保存，下一次生成立即生效。");
       });
     },
@@ -630,7 +630,14 @@ const app = createApp({
         this.userTotal = result.total;
         this.userPage = page;
         const selected = result.rows.find((item) => item.user_id === this.balanceDraft.user_id);
-        if (selected && this.balanceSelection) this.balanceSelection = { ...selected };
+        if (selected && this.balanceSelection) {
+          const oldExpected = this.balanceDraft.expected;
+          this.balanceSelection = { ...selected };
+          this.balanceDraft.expected = selected.amount;
+          if (this.balanceDraft.mode === "set" && this.balanceDraft.amount === oldExpected) {
+            this.balanceDraft.amount = selected.amount;
+          }
+        }
       } catch (error) {
         if (sequence === this.userSequence) this.error = error.message || String(error);
       } finally {

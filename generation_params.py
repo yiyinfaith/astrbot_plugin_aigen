@@ -135,11 +135,17 @@ def openai_size_for_generation(
 
 
 def normalize_aspect_ratio(value: Optional[str], default: str = "1:1") -> str:
-    text = str(value or "").strip()
-    for separator in ("：", "/", "x", "X", "×", "*"):
-        text = text.replace(separator, ":")
-    text = re.sub(r"\s+", "", text)
-    return text if text in SUPPORTED_ASPECT_RATIOS else default
+    def _clean(raw: Optional[str]) -> str:
+        t = str(raw or "").strip()
+        for separator in ("：", "/", "x", "X", "×", "*"):
+            t = t.replace(separator, ":")
+        return re.sub(r"\s+", "", t)
+
+    text = _clean(value)
+    if text in SUPPORTED_ASPECT_RATIOS:
+        return text
+    fallback = _clean(default)
+    return fallback if fallback in SUPPORTED_ASPECT_RATIOS else "1:1"
 
 
 def detect_aspect_ratio_from_image(image_data: bytes, default: str = "1:1") -> str:
@@ -179,20 +185,22 @@ def resolve_image_generation_params(
     detected_resolution = None
     detected_ratio = None
 
-    dimension_match = re.search(r"(?<!\d)(\d{3,4})\s*[xX×*]\s*(\d{3,4})(?!\d)", text)
-    if dimension_match:
+    for dimension_match in re.finditer(
+        r"(?<!\d)(\d{3,4})\s*[xX×*]\s*(\d{3,4})(?!\d)", text
+    ):
         dimension = f"{dimension_match.group(1)}x{dimension_match.group(2)}".lower()
         if dimension in _SIZE_TO_PARAMS:
             detected_resolution, detected_ratio = _SIZE_TO_PARAMS[dimension]
+            break
 
-    ratio_match = re.search(
+    for ratio_match in re.finditer(
         r"(?<!\d)(21|16|9|5|4|3|2|1)\s*[:：/xX×*]\s*(16|9|5|4|3|2|1)(?!\d)",
         text,
-    )
-    if ratio_match:
+    ):
         candidate = f"{ratio_match.group(1)}:{ratio_match.group(2)}"
         if candidate in SUPPORTED_ASPECT_RATIOS:
             detected_ratio = candidate
+            break
 
     resolution_matches = re.findall(
         r"(?<![A-Za-z0-9])([124])\s*[kK](?![A-Za-z0-9])", text
