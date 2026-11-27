@@ -2,7 +2,7 @@
 
 <p align="center"><img src="https://raw.githubusercontent.com/yiyinfaith/astrbot_plugin_aigen/main/logo.png" alt="AIGen Logo" width="160" height="160" /></p>
 
-AstrBot 的生图、生视频、生音频插件：按输入材料自动选择路线与模型，支持多种上游协议、按模型计费、余额与卡密充值，并提供 `generate_image` / `generate_video` / `generate_audio` 函数工具。
+AstrBot 的生图、生视频、生音频、生文件插件：按输入材料自动选择路线与模型，支持多种上游协议、生文件模型内置沙盒/本地工具双模式、按模型计费、余额与卡密充值，并提供 `generate_image` / `generate_video` / `generate_audio` / `generate_file` 函数工具。
 
 💡 **生视频 API 推荐：** [AutoDL](https://www.autodl.art/large-model/comfyui)，成本较低，几分钱/秒。（非广告）
 
@@ -23,6 +23,9 @@ AstrBot 的生图、生视频、生音频插件：按输入材料自动选择路
 | `/<图片预设关键词>` | 使用预设提示词，只取一张图：引用图 > 发送图 > @用户头像 > 发送者头像 |
 | `/生视频`、`/生成视频`、`/视频` | 开始录入视频材料 |
 | `/生音频 朗读\|提示词 [类型]`、`/音频 ...` | 开始录入音频材料，类型见[音频](#音频) |
+| `/生文件`、`/生成文件`、`/文件` | 开始录入文件处理/生成材料（自动判断格式） |
+| `/Word`、`/Excel`、`/PPT`、`/PDF` | 按指定格式开始录入文件材料（不区分大小写） |
+| `/PDF状态`、`/文件能力` | 查看当前生文件工具模式、模型与本地引擎状态 |
 | `/生成` | 提交已录入的材料 |
 | `/设置`、`/设置重置` | 录入中修改 / 清除本次详细参数 |
 | `/清除失败项` | 清除读取失败的材料，保留已成功的部分 |
@@ -88,6 +91,16 @@ AstrBot 的生图、生视频、生音频插件：按输入材料自动选择路
 | `/生音频 朗读 音色转换` | 2 段音频：原语音、目标音色，无文字 | 音色转换 | 需配置 |
 
 音频预设只用于音频条件 TTA：发送 `/<关键词>` 后再发参考音频并 `/生成`。
+
+### 文件（Word / Excel / PPT / PDF）
+
+生文件与生视频、生音频共用同一套交互式材料录入流程（启动命令 → 发文字/文件/图片 → 可选 `/设置` → `/生成`），不被动拦截群文件，临时文件处理完成后自动回收。
+
+- **双工具模式切换**（可在「📄 生文件设置」配置默认值，也可录入中通过 `/设置` 单次切换）：
+  - **模型内置工具（沙盒，`builtin`）**：直接把收集的文字、文档文件与图片传给配置的模型（如通过 [AVA](https://github.com/yiyinfaith/api-via-acp) 接入的 `gemini-4-hydrogen` 或支持代码执行沙盒的 Gemini/OpenAI 模型），由模型内置沙盒完成处理并返回文件附件、链接或分析文本。
+  - **本地工具（`local`）**：由配置的模型通过多轮 Function Calling 调用内置本地引擎（Node 结构化 Word/PPT 渲染器、`python-docx`、`openpyxl`、`python-pptx`、LibreOffice Office→PDF、`pdf2docx` / `pdfplumber` / `PyMuPDF` PDF→Office 与首页预览图）；仅上传文档且仅做纯格式互转（如 `/PDF` 转 PDF）时直接本地零 Token 执行。
+- **WebUI 模型定价**：生文件使用独立的接口与模型配置，可在 **管理中心 → 模型定价** 中按模型 ID 配置按 Token（`p * x + c * y`）或按次（`fixed(...)`）价格，以及 `input_files` 输入文件数量范围。
+- **第三方致谢**：本地 Office/PDF 引擎核心整合自 [Clhikari/astrbot_plugin_office_assistant](https://github.com/Clhikari/astrbot_plugin_office_assistant)（v1.9.2，AGPL-3.0），详情见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 配置教程
 

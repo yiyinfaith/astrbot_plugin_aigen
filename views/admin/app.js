@@ -26,6 +26,7 @@ const capabilityFields = [
   ["input_images", "输入图片范围"],
   ["input_videos", "输入视频范围"],
   ["input_audios", "输入音频范围"],
+  ["input_files", "输入文件范围"],
   ["output_seconds", "输出秒数范围"],
   ["output_resolution", "输出分辨率范围"],
   ["output_aspect_ratio", "输出比例范围"],

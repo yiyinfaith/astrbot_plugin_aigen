@@ -141,6 +141,15 @@ AUDIO = {
         }.items()
     },
 }
+FILE = {
+    "tool_mode": enum("工具模式", "builtin", "local"),
+    "target_format": enum("目标格式", "auto", "word", "excel", "ppt", "pdf"),
+    "word_theme": enum("Word排版风格", "default", "modern", "academic", "executive"),
+    "enable_preview": replace(BOOL, label="附带首页预览图"),
+    "temperature": number("随机性", 0, 2, (0, 0.2, 0.5, 0.8, 1)),
+    "top_p": number("采样概率", 0, 1, (0.5, 0.9, 1)),
+    "max_tokens": number("最大输出 token", 1, 65536, integer=True),
+}
 
 
 def supplied(values: dict) -> dict:
@@ -184,7 +193,7 @@ def parameter_defaults(config: dict, *, include_adapter: bool = False) -> dict:
         elif not isinstance(value, str):
             raise VideoError(f"adapter.{key} 必须是字符串。")
         transport["custom_" + key] = value
-    allowed = IMAGE.keys() | VIDEO.keys() | AUDIO.keys()
+    allowed = IMAGE.keys() | VIDEO.keys() | AUDIO.keys() | FILE.keys()
     if any(key not in allowed for key in values):
         raise VideoError("生成参数默认值包含未知字段，请先查询能力工具支持的字段。")
     return {**supplied(values), **(transport if include_adapter else {})}
@@ -400,9 +409,12 @@ def parameter_specs(
         if mode == "openai_speech" and model.startswith(("tts-1", "tts-1-hd")):
             specs.pop("instructions", None)
         all_specs = AUDIO
+    elif kind == "file":
+        specs = dict(FILE)
+        all_specs = FILE
     else:
-        raise VideoError("媒体类型必须为 image、video 或 audio。")
-    if mode == "custom_endpoint":
+        raise VideoError("媒体类型必须为 image、video、audio 或 file。")
+    if mode == "custom_endpoint" and kind in {"video", "audio"}:
         template = str(config.get("custom_body_template", ""))
         aliases = {"aspect_ratio": "ratio", "response_format": "format"}
         specs = {
@@ -503,6 +515,12 @@ def effective_defaults(kind: str, config: dict) -> dict:
                 "gemini_official": "gemini_voice",
                 "dashscope": "dashscope_voice",
             }.get(config.get("interface_mode"), key)
+        if kind == "file" and key == "enable_preview":
+            defaults[key] = config.get(
+                "enable_preview",
+                (config.get("pdf") or {}).get("enable_preview", False),
+            )
+            continue
         defaults[key] = (
             config.get(key, config.get(source, "上游默认"))
             if kind == "image"
@@ -517,12 +535,17 @@ def describe_capabilities(kind: str, config: dict) -> dict:
     known = str(config.get("model", "")).startswith(
         ("gpt-image", "dall-e", "tts-1")
     ) or config.get("model") in {"IndexTTS-2", "indextts2-v1"}
+    default_mode = (
+        "openai_image"
+        if kind == "image"
+        else "openai_chat"
+        if kind == "file"
+        else "minimax"
+    )
     info = {
         "media_type": kind,
         "model": config.get("model", ""),
-        "interface_mode": config.get(
-            "interface_mode", "openai_image" if kind == "image" else "minimax"
-        ),
+        "interface_mode": config.get("interface_mode", default_mode),
         "model_constraints_known": known,
         "parameters": {
             key: {
@@ -610,6 +633,26 @@ def describe_capabilities(kind: str, config: dict) -> dict:
             info["reference_note"] = (
                 "协议可以编码参考音频；未知模型的音色克隆或编辑能力尚未确认，固定音色模型不能保证还原参考人声。"
             )
+    elif kind == "file":
+        info["tool_mode"] = config.get("tool_mode", "builtin")
+        info["local_formats"] = {
+            "word": bool((config.get("word") or {}).get("enable", True)),
+            "excel": bool((config.get("excel") or {}).get("enable", True)),
+            "excel_script": bool(
+                (config.get("excel") or {}).get("allow_local_excel_script", False)
+            ),
+            "ppt": bool((config.get("ppt") or {}).get("enable", True)),
+            "pdf": True,
+        }
+        from .model_capabilities import has_range
+
+        configured_materials = {
+            key: config["supported_ranges"][key]
+            for key in ("input_text", "input_images", "input_files")
+            if has_range(config, key)
+        }
+        if configured_materials:
+            info["configured_supported_ranges"] = configured_materials
     return info
 
 
@@ -639,16 +682,45 @@ def build_menu(
                 specs["duration"],
                 menu=tuple(sorted(set(specs["duration"].menu + long_spec.menu))),
             )
+    _value_labels = {
+        "builtin": "模型内置工具（沙盒）",
+        "local": "本地工具（Word/Excel/PPT/PDF）",
+        "auto": "自动判断",
+        "word": "Word 文档",
+        "excel": "Excel 表格",
+        "ppt": "PPT 演示文稿",
+        "pdf": "PDF 文档",
+        "default": "默认商务",
+        "modern": "极简现代",
+        "academic": "学术论文",
+        "executive": "深色汇报",
+    }
     for key, spec in specs.items():
         if not spec.menu:
             continue
-        lines = [
-            f"{spec.label}（当前：{current.get(key, defaults.get(key, '上游默认'))}）"
-        ]
+        cur_val = current.get(key, defaults.get(key, "上游默认"))
+        cur_label = (
+            "开"
+            if cur_val is True
+            else "关"
+            if cur_val is False
+            else _value_labels.get(cur_val, str(cur_val))
+            if kind == "file"
+            else str(cur_val)
+        )
+        lines = [f"{spec.label}（当前：{cur_label}）"]
         for value in dict.fromkeys(spec.menu):
             index = str(len(mapping) + 1)
             mapping[index] = (key, value)
-            label = "开" if value is True else "关" if value is False else str(value)
+            label = (
+                "开"
+                if value is True
+                else "关"
+                if value is False
+                else _value_labels.get(value, str(value))
+                if kind == "file"
+                else str(value)
+            )
             lines.append(f"{index}：{label}")
         sections.append("\n".join(lines))
     example, parameters = [], set()

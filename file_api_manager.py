@@ -1,0 +1,1247 @@
+"""Dual-mode file generation API manager (model built-in sandbox + local tools)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import mimetypes
+import re
+import shutil
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+import aiohttp
+from astrbot.api import logger
+
+from .billing import track
+from .config_manager import media_attempts
+from .file_inputs import CollectedFile, guess_mime_type, sanitize_upload_name
+from .file_local_tools import FileLocalToolbox
+from .file_router import (
+    FILE_MODES,
+    FileOptions,
+    select_file_route,
+)
+from .utils import concise_error_detail
+from .video_api_manager import VideoApiManager, VideoHttpError
+from .video_router import VideoError
+
+_MARKDOWN_LINK_RE = re.compile(
+    r"!?\[([^\]]*)\]\(([^)\s]+)\)",
+    re.IGNORECASE,
+)
+_DATA_URL_RE = re.compile(
+    r"data:([a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+)(?:;[^;,]+)*;base64,([A-Za-z0-9+/=\s]+)",
+    re.IGNORECASE,
+)
+_DOWNLOADABLE_EXTS = {
+    ".docx",
+    ".doc",
+    ".xlsx",
+    ".xls",
+    ".pptx",
+    ".ppt",
+    ".pdf",
+    ".csv",
+    ".txt",
+    ".md",
+    ".json",
+    ".xml",
+    ".yaml",
+    ".yml",
+    ".html",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".svg",
+}
+
+
+@dataclass
+class FileResult:
+    """Completed file generation / processing output with optional text summary."""
+
+    paths: tuple[Path, ...] = ()
+    preview_paths: tuple[Path, ...] = ()
+    text: str = ""
+    model: str = ""
+    tool_mode: str = "builtin"
+    task_id: str = ""
+    fallback_urls: tuple[str, ...] = ()
+    direct_local: bool = False
+    completed: bool = True
+
+    @property
+    def path(self) -> Path | None:
+        return self.paths[0] if self.paths else None
+
+
+@dataclass
+class _UsageAccumulator:
+    """Sum upstream token usage across single or multi-turn tool-calling loops."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    cached_tokens: int = 0
+    cache_creation_tokens: int = 0
+    has_usage: bool = False
+
+    def add_response(self, data: dict[str, Any]) -> None:
+        if not isinstance(data, dict):
+            return
+        usage = (
+            data.get("usage")
+            or data.get("usageMetadata")
+            or (data.get("response") or {}).get("usage")
+            if isinstance(data.get("response"), dict)
+            else data.get("usage") or data.get("usageMetadata")
+        )
+        if not isinstance(usage, dict):
+            return
+        inp = next(
+            (
+                int(usage[k])
+                for k in ("input_tokens", "prompt_tokens", "promptTokenCount")
+                if isinstance(usage.get(k), (int, float)) and usage[k] >= 0
+            ),
+            None,
+        )
+        out = next(
+            (
+                int(usage[k])
+                for k in ("output_tokens", "completion_tokens", "candidatesTokenCount")
+                if isinstance(usage.get(k), (int, float)) and usage[k] >= 0
+            ),
+            None,
+        )
+        if "candidatesTokenCount" in usage and isinstance(
+            usage.get("thoughtsTokenCount"), (int, float)
+        ):
+            out = int(usage["candidatesTokenCount"]) + int(usage["thoughtsTokenCount"])
+        tot = next(
+            (
+                int(usage[k])
+                for k in ("total_tokens", "totalTokenCount")
+                if isinstance(usage.get(k), (int, float)) and usage[k] >= 0
+            ),
+            None,
+        )
+        if inp is None and out is None and tot is None:
+            return
+        self.has_usage = True
+        if inp is not None:
+            self.input_tokens += inp
+        if out is not None:
+            self.output_tokens += out
+        if tot is not None:
+            self.total_tokens += tot
+        elif inp is not None or out is not None:
+            self.total_tokens += (inp or 0) + (out or 0)
+
+        in_details = (
+            usage.get("input_tokens_details")
+            or usage.get("prompt_tokens_details")
+            or {}
+        )
+        if isinstance(in_details, dict) and isinstance(
+            in_details.get("cached_tokens"), (int, float)
+        ):
+            self.cached_tokens += int(in_details["cached_tokens"])
+        elif isinstance(usage.get("cachedContentTokenCount"), (int, float)):
+            self.cached_tokens += int(usage["cachedContentTokenCount"])
+        if isinstance(usage.get("cache_creation_input_tokens"), (int, float)):
+            self.cache_creation_tokens += int(usage["cache_creation_input_tokens"])
+
+    def to_payload(self) -> dict[str, Any]:
+        if not self.has_usage:
+            return {}
+        usage: dict[str, Any] = {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens or (self.input_tokens + self.output_tokens),
+        }
+        if self.cached_tokens:
+            usage["input_tokens_details"] = {"cached_tokens": self.cached_tokens}
+        if self.cache_creation_tokens:
+            usage["cache_creation_input_tokens"] = self.cache_creation_tokens
+        return {"usage": usage}
+
+
+def _ext_from_mime(mime: str) -> str:
+    mime = str(mime or "").split(";", 1)[0].strip().lower()
+    reverse = {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+        "application/msword": ".doc",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+        "application/vnd.ms-excel": ".xls",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+        "application/vnd.ms-powerpoint": ".ppt",
+        "application/pdf": ".pdf",
+        "text/csv": ".csv",
+        "text/plain": ".txt",
+        "text/markdown": ".md",
+        "application/json": ".json",
+        "application/zip": ".zip",
+        "text/html": ".html",
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+    }
+    if mime in reverse:
+        return reverse[mime]
+    guessed = mimetypes.guess_extension(mime) or ""
+    return guessed if guessed else ".bin"
+
+
+def _detect_image_mime(raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
+class FileApiManager(VideoApiManager):
+    """Run file generation/processing via model built-in tools or local Office/PDF tools."""
+
+    def __init__(self, config: dict, data_dir: Path):
+        super().__init__(
+            {k: v for k, v in (config or {}).items() if v is not None},
+            data_dir,
+        )
+        self.data_dir = Path(data_dir) / "files"
+
+    def file_endpoint(self, effective: dict) -> str:
+        """Build the upstream endpoint URL according to interface_mode."""
+        mode = str(effective.get("interface_mode", "openai_chat") or "openai_chat")
+        model = str(effective.get("model", "") or "").strip()
+        base = str(effective.get("base_url", "") or "").strip()
+        if not base and mode == "gemini_official":
+            base = "https://generativelanguage.googleapis.com"
+        parsed = urlsplit(base)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.username
+            or parsed.password
+        ):
+            raise VideoError("请配置完整的生文件 HTTP(S) 接口地址。")
+        if mode == "custom_endpoint":
+            return base
+        root = parsed.path.rstrip("/")
+        root = re.sub(
+            r"/(?:v1/chat/completions|v1/responses|v1beta/models/[^/]+:(?:stream)?generateContent)$",
+            "",
+            root,
+        )
+        root = re.sub(r"/(?:v1|v1beta)$", "", root)
+        if mode == "openai_chat":
+            path = "/v1/chat/completions"
+        elif mode == "openai_response":
+            path = "/v1/responses"
+        elif mode == "gemini_official":
+            path = f"/v1beta/models/{quote(model, safe='')}:generateContent"
+        else:
+            raise VideoError(f"不支持的生文件接口模式：{mode}")
+        return urlunsplit((parsed.scheme, parsed.netloc, root + path, "", ""))
+
+    def prepare(
+        self,
+        options: FileOptions,
+        files: list[CollectedFile],
+        images: list[bytes],
+    ) -> tuple[str, dict]:
+        """Validate route, parameters, endpoint and keys before billed submission."""
+        tool_mode, effective = select_file_route(
+            self.config, options, files, images, validate_materials=True
+        )
+        if not effective.get("_direct_local_conversion"):
+            mode = effective.get("interface_mode", "openai_chat")
+            if mode not in FILE_MODES:
+                raise VideoError(f"不支持的生文件接口模式：{mode}")
+            self.file_endpoint(effective)
+            if not self._normalize_keys(effective.get("api_keys")):
+                raise VideoError("请先在「生文件设置」中配置 API Keys。")
+        return tool_mode, effective
+
+    async def generate(
+        self,
+        options: FileOptions,
+        files: list[CollectedFile],
+        images: list[bytes],
+    ) -> FileResult:
+        """Execute file generation/processing in builtin or local tool mode."""
+        tool_mode, effective = self.prepare(options, files, images)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        task_id = uuid.uuid4().hex[:12]
+        task_dir = self.data_dir / f"task_{task_id}"
+        task_dir.mkdir(parents=True, exist_ok=True)
+
+        direct = effective.get("_direct_local_conversion")
+        if direct:
+            toolbox = FileLocalToolbox(task_dir, effective, files, images)
+            try:
+                direction, target = direct
+                outputs, summary = await toolbox.run_direct_conversion(direction, target)
+                previews = await toolbox.generate_previews(outputs)
+                return FileResult(
+                    paths=tuple(outputs),
+                    preview_paths=tuple(previews),
+                    text=summary,
+                    model="local-direct",
+                    tool_mode="local",
+                    task_id=task_id,
+                    direct_local=True,
+                    completed=True,
+                )
+            finally:
+                toolbox.close()
+
+        key = await self.get_key()
+        if not key:
+            raise VideoError("请先在「生文件设置」中配置 API Keys。")
+
+        if tool_mode == "builtin":
+            return await self._run_builtin_mode(
+                task_id=task_id,
+                task_dir=task_dir,
+                effective=effective,
+                key=key,
+                options=options,
+                files=files,
+                images=images,
+            )
+
+        return await self._run_local_tool_mode(
+            task_id=task_id,
+            task_dir=task_dir,
+            effective=effective,
+            key=key,
+            options=options,
+            files=files,
+            images=images,
+        )
+
+    async def _post_model_json(
+        self,
+        url: str,
+        effective: dict,
+        key: str,
+        body: dict[str, Any],
+    ) -> dict[str, Any]:
+        """POST to the configured model API (supports JSON and SSE responses)."""
+        mode = effective.get("interface_mode", "openai_chat")
+        headers = {"Content-Type": "application/json"}
+        if mode == "gemini_official":
+            headers["x-goog-api-key"] = key
+        else:
+            headers["Authorization"] = f"Bearer {key}"
+
+        proxy = self._get_request_proxy(
+            url,
+            effective.get("proxy_url") if effective.get("use_proxy") else None,
+        )
+        timeout_sec = max(10, int(effective.get("timeout", 120) or 120))
+        session = await self._get_session()
+        track(state="submitted")
+        async with session.post(
+            url,
+            json=body,
+            headers=headers,
+            proxy=proxy,
+            timeout=aiohttp.ClientTimeout(total=timeout_sec),
+        ) as response:
+            track(status=response.status)
+            raw_text = await response.text()
+            if response.status >= 400:
+                detail = concise_error_detail(raw_text.replace(key, "[redacted]"))
+                raise VideoHttpError(
+                    f"生文件接口错误（HTTP {response.status}）：{detail}",
+                    response.status,
+                )
+            content_type = str(response.headers.get("Content-Type") or "").lower()
+            if "text/event-stream" in content_type or raw_text.lstrip().startswith("data:"):
+                return self._parse_sse_response(mode, raw_text)
+            try:
+                data = json.loads(raw_text)
+            except ValueError as exc:
+                raise VideoError(
+                    "生文件接口返回了非 JSON 响应："
+                    + concise_error_detail(raw_text[:200])
+                ) from exc
+            if not isinstance(data, dict):
+                raise VideoError("生文件接口返回格式异常（非 JSON 对象）。")
+            return data
+
+    @staticmethod
+    def _parse_sse_response(mode: str, raw_text: str) -> dict[str, Any]:
+        """Reassemble OpenAI Chat / Responses / Gemini SSE stream into one JSON payload."""
+        chunks: list[dict[str, Any]] = []
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                obj = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                chunks.append(obj)
+        if not chunks:
+            raise VideoError("流式响应未返回有效内容。")
+
+        if mode == "openai_response":
+            for obj in reversed(chunks):
+                if isinstance(obj.get("response"), dict) and obj.get("type") in {
+                    "response.completed",
+                    "response.incomplete",
+                }:
+                    return obj["response"]
+            return chunks[-1]
+
+        if mode == "gemini_official":
+            parts: list[dict[str, Any]] = []
+            usage = None
+            for obj in chunks:
+                if isinstance(obj.get("usageMetadata"), dict):
+                    usage = obj["usageMetadata"]
+                for cand in obj.get("candidates") or []:
+                    for part in (cand.get("content") or {}).get("parts") or []:
+                        if isinstance(part, dict):
+                            parts.append(part)
+            return {
+                "candidates": [{"content": {"role": "model", "parts": parts}}],
+                **({"usageMetadata": usage} if usage else {}),
+            }
+
+        # OpenAI Chat Completions SSE aggregation
+        text_parts: list[str] = []
+        images: list[Any] = []
+        files: list[Any] = []
+        tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+        usage = None
+        resp_id = ""
+        for obj in chunks:
+            resp_id = resp_id or str(obj.get("id") or "")
+            if isinstance(obj.get("usage"), dict):
+                usage = obj["usage"]
+            for choice in obj.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if not isinstance(delta, dict):
+                    continue
+                if isinstance(delta.get("content"), str):
+                    text_parts.append(delta["content"])
+                if isinstance(delta.get("images"), list):
+                    images.extend(delta["images"])
+                if isinstance(delta.get("files"), list):
+                    files.extend(delta["files"])
+                for tc in delta.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = int(tc.get("index", len(tool_calls_by_idx)))
+                    entry = tool_calls_by_idx.setdefault(
+                        idx,
+                        {
+                            "id": "",
+                            "type": tc.get("type", "function"),
+                            "function": {"name": "", "arguments": ""},
+                        },
+                    )
+                    if tc.get("id"):
+                        entry["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        entry["function"]["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        entry["function"]["arguments"] += str(fn["arguments"])
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": "".join(text_parts),
+        }
+        if images:
+            message["images"] = images
+        if files:
+            message["files"] = files
+        if tool_calls_by_idx:
+            message["tool_calls"] = [
+                tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)
+            ]
+        return {
+            "id": resp_id,
+            "choices": [{"index": 0, "message": message}],
+            **({"usage": usage} if usage else {}),
+        }
+
+    # ------------------------------------------------------------------
+    # Mode A: Built-in Model Tools / Sandbox (e.g. AVA gemini-4-hydrogen)
+    # ------------------------------------------------------------------
+
+    def _build_builtin_prompt(
+        self, options: FileOptions, files: list[CollectedFile], images: list[bytes], effective: dict
+    ) -> str:
+        target = effective.get("target_format", "auto")
+        parts: list[str] = []
+        if target and target != "auto":
+            parts.append(f"【目标格式】请输出或处理为 {target.upper()} 文件。")
+        word_theme = str(effective.get("word_theme", "") or "").strip()
+        if word_theme and word_theme != "default":
+            parts.append(f"【排版风格】{word_theme}。")
+        if files:
+            parts.append(
+                "【已附带文件】" + "、".join(f"{f.name} ({f.mime})" for f in files)
+            )
+        if options.prompt.strip():
+            parts.append(options.prompt.strip())
+        elif files:
+            parts.append("请根据附带文件完成解析或处理，并输出整理后的结果文件与简明中文说明。")
+        return "\n\n".join(parts)
+
+    def _build_builtin_request_body(
+        self,
+        effective: dict,
+        prompt_text: str,
+        files: list[CollectedFile],
+        images: list[bytes],
+    ) -> dict[str, Any]:
+        mode = effective.get("interface_mode", "openai_chat")
+        model = effective["model"]
+        use_stream = bool(effective.get("use_stream", False))
+
+        system_hint = (
+            "你是一个具备文件读取、代码执行与文档生成能力的 AI 助手。"
+            "请直接使用你的内置工具/沙盒处理用户附带的文件并按要求生成高质量的 Word/Excel/PPT/PDF 或文本文件。"
+            "如果生成了文件，请直接返回文件附件或可下载链接，并附简洁中文说明。"
+        )
+
+        if mode == "gemini_official":
+            parts: list[dict[str, Any]] = [{"text": prompt_text}]
+            for img in images:
+                parts.append(
+                    {
+                        "inlineData": {
+                            "mimeType": _detect_image_mime(img),
+                            "data": base64.b64encode(img).decode("ascii"),
+                        }
+                    }
+                )
+            for f in files:
+                parts.append(
+                    {
+                        "inlineData": {
+                            "mimeType": f.mime,
+                            "data": base64.b64encode(f.data).decode("ascii"),
+                            "displayName": f.name,
+                        }
+                    }
+                )
+            body: dict[str, Any] = {
+                "systemInstruction": {"parts": [{"text": system_hint}]},
+                "contents": [{"role": "user", "parts": parts}],
+            }
+            gen_cfg: dict[str, Any] = {}
+            for src, dst in (
+                ("temperature", "temperature"),
+                ("top_p", "topP"),
+                ("max_tokens", "maxOutputTokens"),
+            ):
+                if src in effective and effective[src] is not None:
+                    gen_cfg[dst] = effective[src]
+            if gen_cfg:
+                body["generationConfig"] = gen_cfg
+            # Official Google Gemini endpoint benefits from native codeExecution tool.
+            base = str(effective.get("base_url") or "").lower()
+            if not base or "generativelanguage.googleapis.com" in base:
+                body["tools"] = [{"codeExecution": {}}]
+            return body
+
+        if mode == "openai_response":
+            content: list[dict[str, Any]] = [{"type": "input_text", "text": prompt_text}]
+            for img in images:
+                mime = _detect_image_mime(img)
+                content.append(
+                    {
+                        "type": "input_image",
+                        "image_url": f"data:{mime};base64,{base64.b64encode(img).decode('ascii')}",
+                    }
+                )
+            for f in files:
+                content.append(
+                    {
+                        "type": "input_file",
+                        "filename": f.name,
+                        "file_data": f.to_data_url(),
+                    }
+                )
+            body = {
+                "model": model,
+                "instructions": system_hint,
+                "input": [{"role": "user", "content": content}],
+                "stream": use_stream,
+            }
+            for src, dst in (
+                ("temperature", "temperature"),
+                ("top_p", "top_p"),
+                ("max_tokens", "max_output_tokens"),
+            ):
+                if src in effective and effective[src] is not None:
+                    body[dst] = effective[src]
+            return body
+
+        # openai_chat & custom_endpoint (OpenAI Chat Completions compatible, incl. AVA!)
+        content_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+        for img in images:
+            mime = _detect_image_mime(img)
+            content_blocks.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{mime};base64,{base64.b64encode(img).decode('ascii')}"
+                    },
+                }
+            )
+        for f in files:
+            content_blocks.append(
+                {
+                    "type": "file",
+                    "file": {
+                        "filename": f.name,
+                        "file_data": f.to_data_url(),
+                    },
+                }
+            )
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_hint},
+                {"role": "user", "content": content_blocks},
+            ],
+            "stream": use_stream,
+        }
+        if use_stream:
+            body["stream_options"] = {"include_usage": True}
+        for key in ("temperature", "top_p", "max_tokens"):
+            if key in effective and effective[key] is not None:
+                body[key] = effective[key]
+        return body
+
+    async def _run_builtin_mode(
+        self,
+        *,
+        task_id: str,
+        task_dir: Path,
+        effective: dict,
+        key: str,
+        options: FileOptions,
+        files: list[CollectedFile],
+        images: list[bytes],
+    ) -> FileResult:
+        url = self.file_endpoint(effective)
+        prompt_text = self._build_builtin_prompt(options, files, images, effective)
+        body = self._build_builtin_request_body(effective, prompt_text, files, images)
+        data = await self._post_model_json(url, effective, key, body)
+
+        acc = _UsageAccumulator()
+        acc.add_response(data)
+        outputs_dir = task_dir / "outputs"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+
+        text, saved_paths, fallback_urls = await self._extract_builtin_outputs(
+            data=data,
+            outputs_dir=outputs_dir,
+            effective=effective,
+        )
+        if not saved_paths and not text.strip():
+            track(state="failed")
+            raise VideoError("模型未返回任何文件或文本结果，请检查模型配置或重试。")
+
+        # Optional preview for returned PDF/Office files
+        previews: list[Path] = []
+        if saved_paths and bool(
+            effective.get(
+                "enable_preview",
+                (effective.get("pdf") or {}).get("enable_preview", False),
+            )
+        ):
+            toolbox = FileLocalToolbox(task_dir, effective, [], [])
+            try:
+                previews = await toolbox.generate_previews(saved_paths)
+            finally:
+                toolbox.close()
+
+        track(state="completed", payload=acc.to_payload() or data)
+        return FileResult(
+            paths=tuple(saved_paths),
+            preview_paths=tuple(previews),
+            text=text.strip(),
+            model=effective["model"],
+            tool_mode="builtin",
+            task_id=str(data.get("id") or task_id),
+            fallback_urls=tuple(fallback_urls),
+            completed=True,
+        )
+
+    async def _extract_builtin_outputs(
+        self,
+        *,
+        data: dict[str, Any],
+        outputs_dir: Path,
+        effective: dict,
+    ) -> tuple[str, list[Path], list[str]]:
+        """Extract assistant text and all inline/linked file artifacts from response."""
+        mode = effective.get("interface_mode", "openai_chat")
+        text_chunks: list[str] = []
+        inline_items: list[tuple[str, str, bytes]] = []  # (name, mime, raw_bytes)
+        remote_items: list[tuple[str, str]] = []  # (hint_name, url)
+
+        def collect_file_dict(obj: dict[str, Any]) -> None:
+            if not isinstance(obj, dict):
+                return
+            name = str(
+                obj.get("filename")
+                or obj.get("name")
+                or obj.get("displayName")
+                or obj.get("title")
+                or ""
+            ).strip()
+            mime = str(obj.get("mimeType") or obj.get("mime_type") or "").strip()
+            for b64_key in ("file_data", "data", "b64_json", "bytesBase64Encoded", "result"):
+                val = obj.get(b64_key)
+                if isinstance(val, str) and len(val) > 16:
+                    decoded = self._decode_inline_data(val, mime)
+                    if decoded is not None:
+                        raw, detected_mime = decoded
+                        inline_items.append((name, detected_mime, raw))
+                        return
+            for url_key in ("url", "file_url", "download_url", "fileUri"):
+                val = obj.get(url_key)
+                if isinstance(val, str) and val.startswith(("http://", "https://")):
+                    remote_items.append((name, val))
+                    return
+                if isinstance(val, str) and val.startswith("data:"):
+                    decoded = self._decode_inline_data(val, mime)
+                    if decoded is not None:
+                        raw, detected_mime = decoded
+                        inline_items.append((name, detected_mime, raw))
+                        return
+
+        if mode == "gemini_official":
+            for cand in data.get("candidates") or []:
+                for part in (cand.get("content") or {}).get("parts") or []:
+                    if not isinstance(part, dict):
+                        continue
+                    if isinstance(part.get("text"), str) and not part.get("thought"):
+                        text_chunks.append(part["text"])
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if isinstance(inline, dict):
+                        collect_file_dict(inline)
+                    fdata = part.get("fileData") or part.get("file_data")
+                    if isinstance(fdata, dict):
+                        collect_file_dict(fdata)
+        elif mode == "openai_response":
+            if isinstance(data.get("output_text"), str) and data["output_text"]:
+                text_chunks.append(data["output_text"])
+            for item in data.get("output") or []:
+                if not isinstance(item, dict):
+                    continue
+                itype = item.get("type", "")
+                if itype in {"file", "output_file", "image_generation_call"}:
+                    collect_file_dict(item)
+                elif itype == "message":
+                    for part in item.get("content") or []:
+                        if not isinstance(part, dict):
+                            continue
+                        if isinstance(part.get("text"), str):
+                            text_chunks.append(part["text"])
+                        if part.get("type") in {"file", "output_file", "output_image"}:
+                            collect_file_dict(part)
+                        for ann in part.get("annotations") or []:
+                            if isinstance(ann, dict):
+                                collect_file_dict(ann)
+        else:
+            # OpenAI Chat Completions (and custom_endpoint)
+            for choice in data.get("choices") or []:
+                msg = choice.get("message") or {}
+                if not isinstance(msg, dict):
+                    continue
+                content = msg.get("content")
+                if isinstance(content, str):
+                    text_chunks.append(content)
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, str):
+                            text_chunks.append(part)
+                        elif isinstance(part, dict):
+                            if isinstance(part.get("text"), str):
+                                text_chunks.append(part["text"])
+                            if part.get("type") in {"file", "output_file", "file_url"}:
+                                collect_file_dict(part.get("file") or part)
+                            elif part.get("type") == "image_url":
+                                iu = part.get("image_url")
+                                collect_file_dict(
+                                    iu if isinstance(iu, dict) else {"url": iu}
+                                )
+                for list_key in ("files", "attachments", "images"):
+                    items = msg.get(list_key)
+                    if isinstance(items, list):
+                        for entry in items:
+                            if isinstance(entry, str):
+                                collect_file_dict({"url": entry})
+                            elif isinstance(entry, dict):
+                                if isinstance(entry.get("image_url"), dict):
+                                    collect_file_dict(entry["image_url"])
+                                elif isinstance(entry.get("file"), dict):
+                                    collect_file_dict(entry["file"])
+                                else:
+                                    collect_file_dict(entry)
+
+        full_text = "\n".join(c for c in text_chunks if c).strip()
+
+        # Scan markdown links and data URLs inside text
+        for match in _MARKDOWN_LINK_RE.finditer(full_text):
+            label, href = match.group(1).strip(), match.group(2).strip()
+            if href.startswith("data:"):
+                decoded = self._decode_inline_data(href, "")
+                if decoded is not None:
+                    raw, mime = decoded
+                    inline_items.append((label, mime, raw))
+            elif href.startswith(("http://", "https://")) and self._looks_like_artifact_url(
+                href, label
+            ):
+                remote_items.append((label, href))
+
+        # Clean giant raw data URLs from user-facing text summary
+        cleaned_text = _DATA_URL_RE.sub("[已附带生成文件]", full_text).strip()
+
+        saved_paths: list[Path] = []
+        fallback_urls: list[str] = []
+        used_names: set[str] = set()
+        seen_urls: set[str] = set()
+        max_bytes = max(1, int(effective.get("max_file_size_mb", 20) or 20)) * 1024 * 1024
+
+        def unique_path(hint_name: str, mime: str, idx: int) -> Path:
+            ext = _ext_from_mime(mime)
+            base = sanitize_upload_name(hint_name, fallback=f"generated_{idx}{ext}")
+            if "." not in base:
+                base += ext
+            candidate = base
+            counter = 2
+            while candidate in used_names:
+                stem, dot, suf = base.rpartition(".")
+                candidate = f"{stem}_{counter}.{suf}" if dot else f"{base}_{counter}"
+                counter += 1
+            used_names.add(candidate)
+            return outputs_dir / candidate
+
+        for idx, (hint_name, mime, raw) in enumerate(inline_items, 1):
+            if not raw or len(raw) > max_bytes:
+                continue
+            final_mime = guess_mime_type(hint_name, raw, fallback=mime)
+            path = unique_path(hint_name, final_mime, idx)
+            await asyncio.to_thread(path.write_bytes, raw)
+            saved_paths.append(path)
+
+        for idx, (hint_name, remote_url) in enumerate(remote_items, len(inline_items) + 1):
+            if remote_url in seen_urls:
+                continue
+            seen_urls.add(remote_url)
+            downloaded = await self._download_artifact(
+                remote_url, effective, max_bytes=max_bytes
+            )
+            if downloaded is None:
+                fallback_urls.append(remote_url)
+                continue
+            raw, header_mime = downloaded
+            url_name = unquote(Path(urlsplit(remote_url).path).name)
+            chosen_name = hint_name if "." in hint_name else (url_name or hint_name)
+            final_mime = guess_mime_type(chosen_name, raw, fallback=header_mime)
+            path = unique_path(chosen_name, final_mime, idx)
+            await asyncio.to_thread(path.write_bytes, raw)
+            saved_paths.append(path)
+
+        return cleaned_text, saved_paths, fallback_urls
+
+    @staticmethod
+    def _decode_inline_data(value: str, fallback_mime: str = "") -> tuple[bytes, str] | None:
+        text = value.strip()
+        mime = fallback_mime
+        if text.startswith("data:"):
+            header, sep, b64 = text.partition(",")
+            if not sep:
+                return None
+            mime = header[5:].split(";", 1)[0].strip().lower() or fallback_mime
+            text = b64
+        try:
+            raw = base64.b64decode(re.sub(r"\s+", "", text), validate=True)
+        except ValueError:
+            return None
+        return (raw, mime) if raw else None
+
+    @staticmethod
+    def _looks_like_artifact_url(url: str, label: str = "") -> bool:
+        path = urlsplit(url).path.lower()
+        if any(path.endswith(ext) for ext in _DOWNLOADABLE_EXTS):
+            return True
+        if any(token in path for token in ("/assets/", "/files/", "/download/", "/artifacts/")):
+            return True
+        if "." in label and any(label.lower().endswith(ext) for ext in _DOWNLOADABLE_EXTS):
+            return True
+        return False
+
+    async def _download_artifact(
+        self, url: str, effective: dict, *, max_bytes: int
+    ) -> tuple[bytes, str] | None:
+        attempts = media_attempts(effective, "file")
+        proxy = self._get_request_proxy(
+            url,
+            effective.get("proxy_url") if effective.get("use_proxy") else None,
+        )
+        timeout_sec = max(15, int(effective.get("timeout", 120) or 120))
+        session = await self._get_session()
+        for attempt in range(attempts):
+            try:
+                async with session.get(
+                    url,
+                    proxy=proxy,
+                    timeout=aiohttp.ClientTimeout(total=timeout_sec),
+                ) as resp:
+                    if resp.status >= 400:
+                        raise aiohttp.ClientError(f"HTTP {resp.status}")
+                    buf = bytearray()
+                    async for chunk in resp.content.iter_chunked(65536):
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            raise VideoError("返回文件超过大小上限。")
+                    mime = str(resp.headers.get("Content-Type") or "").split(";", 1)[0]
+                    return bytes(buf), mime
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Artifact download failed (attempt %d/%d) for %s: %s",
+                    attempt + 1,
+                    attempts,
+                    url[:120],
+                    exc,
+                )
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(min(1.0 * (attempt + 1), 3.0))
+        return None
+
+    # ------------------------------------------------------------------
+    # Mode B: Local Office/PDF Tool Calling Loop
+    # ------------------------------------------------------------------
+
+    async def _run_local_tool_mode(
+        self,
+        *,
+        task_id: str,
+        task_dir: Path,
+        effective: dict,
+        key: str,
+        options: FileOptions,
+        files: list[CollectedFile],
+        images: list[bytes],
+    ) -> FileResult:
+        toolbox = FileLocalToolbox(task_dir, effective, files, images)
+        url = self.file_endpoint(effective)
+        mode = effective.get("interface_mode", "openai_chat")
+        max_turns = max(1, min(30, int(effective.get("max_tool_turns", 12) or 12)))
+        acc = _UsageAccumulator()
+        final_text = ""
+
+        try:
+            system_prompt = toolbox.build_system_prompt(
+                target_format=effective.get("target_format", "auto"),
+                word_theme=str(effective.get("word_theme", "") or ""),
+            )
+            user_prompt = options.prompt.strip() or (
+                "请先读取已上传的文件并按目标格式完成整理、生成或转换。"
+            )
+            schemas = toolbox.tool_schemas()
+
+            if mode == "gemini_official":
+                final_text = await self._loop_gemini_tools(
+                    url, effective, key, system_prompt, user_prompt, schemas, toolbox, max_turns, acc
+                )
+            elif mode == "openai_response":
+                final_text = await self._loop_openai_responses_tools(
+                    url, effective, key, system_prompt, user_prompt, schemas, toolbox, max_turns, acc
+                )
+            else:
+                final_text = await self._loop_openai_chat_tools(
+                    url, effective, key, system_prompt, user_prompt, schemas, toolbox, max_turns, acc
+                )
+
+            outputs = [p for p in toolbox.exported_paths if p.is_file()]
+            previews = await toolbox.generate_previews(outputs) if outputs else []
+            if not outputs and not final_text.strip():
+                track(state="failed")
+                raise VideoError("本地工具处理完成，但模型未生成任何文件或说明文本。")
+
+            track(state="completed", payload=acc.to_payload())
+            return FileResult(
+                paths=tuple(outputs),
+                preview_paths=tuple(previews),
+                text=final_text.strip(),
+                model=effective["model"],
+                tool_mode="local",
+                task_id=task_id,
+                completed=True,
+            )
+        finally:
+            toolbox.close()
+
+    async def _loop_openai_chat_tools(
+        self,
+        url: str,
+        effective: dict,
+        key: str,
+        system_prompt: str,
+        user_prompt: str,
+        schemas: list[dict[str, Any]],
+        toolbox: FileLocalToolbox,
+        max_turns: int,
+        acc: _UsageAccumulator,
+    ) -> str:
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        oai_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "parameters": t["parameters"],
+                },
+            }
+            for t in schemas
+        ]
+        last_text = ""
+        for _turn in range(max_turns):
+            body: dict[str, Any] = {
+                "model": effective["model"],
+                "messages": messages,
+                "tools": oai_tools,
+                "tool_choice": "auto",
+                "stream": False,
+            }
+            for opt in ("temperature", "top_p", "max_tokens"):
+                if opt in effective and effective[opt] is not None:
+                    body[opt] = effective[opt]
+            data = await self._post_model_json(url, effective, key, body)
+            acc.add_response(data)
+            choices = data.get("choices") or []
+            if not choices:
+                break
+            msg = choices[0].get("message") or {}
+            content = msg.get("content") or ""
+            if isinstance(content, str) and content.strip():
+                last_text = content.strip()
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                return last_text
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": content if isinstance(content, str) else "",
+                    "tool_calls": tool_calls,
+                }
+            )
+            for tc in tool_calls:
+                call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
+                fn = tc.get("function") or {}
+                name = str(fn.get("name") or "")
+                raw_args = fn.get("arguments", "{}")
+                try:
+                    parsed_args = (
+                        json.loads(raw_args)
+                        if isinstance(raw_args, str) and raw_args.strip()
+                        else (raw_args if isinstance(raw_args, dict) else {})
+                    )
+                except ValueError:
+                    parsed_args = {}
+                tool_out = await toolbox.execute_tool(name, parsed_args)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": tool_out,
+                    }
+                )
+        return last_text
+
+    async def _loop_openai_responses_tools(
+        self,
+        url: str,
+        effective: dict,
+        key: str,
+        system_prompt: str,
+        user_prompt: str,
+        schemas: list[dict[str, Any]],
+        toolbox: FileLocalToolbox,
+        max_turns: int,
+        acc: _UsageAccumulator,
+    ) -> str:
+        items: list[dict[str, Any]] = [
+            {"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}
+        ]
+        resp_tools = [
+            {
+                "type": "function",
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["parameters"],
+            }
+            for t in schemas
+        ]
+        last_text = ""
+        for _turn in range(max_turns):
+            body: dict[str, Any] = {
+                "model": effective["model"],
+                "instructions": system_prompt,
+                "input": items,
+                "tools": resp_tools,
+                "stream": False,
+            }
+            for src, dst in (
+                ("temperature", "temperature"),
+                ("top_p", "top_p"),
+                ("max_tokens", "max_output_tokens"),
+            ):
+                if src in effective and effective[src] is not None:
+                    body[dst] = effective[src]
+            data = await self._post_model_json(url, effective, key, body)
+            acc.add_response(data)
+            outputs = data.get("output") or []
+            calls = []
+            for item in outputs:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "function_call":
+                    calls.append(item)
+                elif item.get("type") == "message":
+                    for part in item.get("content") or []:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            last_text = part["text"].strip() or last_text
+            if not calls:
+                return last_text
+            items.extend(calls)
+            for call in calls:
+                call_id = str(call.get("call_id") or call.get("id") or "")
+                name = str(call.get("name") or "")
+                raw_args = call.get("arguments", "{}")
+                try:
+                    parsed_args = (
+                        json.loads(raw_args)
+                        if isinstance(raw_args, str) and raw_args.strip()
+                        else (raw_args if isinstance(raw_args, dict) else {})
+                    )
+                except ValueError:
+                    parsed_args = {}
+                tool_out = await toolbox.execute_tool(name, parsed_args)
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": tool_out,
+                    }
+                )
+        return last_text
+
+    async def _loop_gemini_tools(
+        self,
+        url: str,
+        effective: dict,
+        key: str,
+        system_prompt: str,
+        user_prompt: str,
+        schemas: list[dict[str, Any]],
+        toolbox: FileLocalToolbox,
+        max_turns: int,
+        acc: _UsageAccumulator,
+    ) -> str:
+        contents: list[dict[str, Any]] = [
+            {"role": "user", "parts": [{"text": user_prompt}]}
+        ]
+        declarations = [
+            {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["parameters"],
+            }
+            for t in schemas
+        ]
+        last_text = ""
+        for _turn in range(max_turns):
+            body: dict[str, Any] = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": contents,
+                "tools": [{"functionDeclarations": declarations}],
+            }
+            gen_cfg: dict[str, Any] = {}
+            for src, dst in (
+                ("temperature", "temperature"),
+                ("top_p", "topP"),
+                ("max_tokens", "maxOutputTokens"),
+            ):
+                if src in effective and effective[src] is not None:
+                    gen_cfg[dst] = effective[src]
+            if gen_cfg:
+                body["generationConfig"] = gen_cfg
+            data = await self._post_model_json(url, effective, key, body)
+            acc.add_response(data)
+            cands = data.get("candidates") or []
+            if not cands:
+                break
+            model_parts = (cands[0].get("content") or {}).get("parts") or []
+            calls = []
+            for part in model_parts:
+                if not isinstance(part, dict):
+                    continue
+                if isinstance(part.get("text"), str) and not part.get("thought"):
+                    if part["text"].strip():
+                        last_text = part["text"].strip()
+                fc = part.get("functionCall") or part.get("function_call")
+                if isinstance(fc, dict):
+                    calls.append(fc)
+            if not calls:
+                return last_text
+            contents.append({"role": "model", "parts": model_parts})
+            resp_parts = []
+            for fc in calls:
+                name = str(fc.get("name") or "")
+                parsed_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                tool_out = await toolbox.execute_tool(name, parsed_args)
+                try:
+                    resp_obj = json.loads(tool_out)
+                except ValueError:
+                    resp_obj = {"output": tool_out}
+                resp_parts.append(
+                    {
+                        "functionResponse": {
+                            "name": name,
+                            "response": resp_obj,
+                        }
+                    }
+                )
+            contents.append({"role": "user", "parts": resp_parts})
+        return last_text

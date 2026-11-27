@@ -25,6 +25,9 @@ fonts/
 config_backups/
 video/
 audio/
+files/
+office_engine/word_renderer_js/node_modules/
+office_engine/word_renderer_js/dist/
 .env
 .env.*
 *.mp4

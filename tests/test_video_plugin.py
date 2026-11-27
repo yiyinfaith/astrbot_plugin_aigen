@@ -29,6 +29,10 @@ inputs = importlib.import_module(PACKAGE + ".video_inputs")
 utils = importlib.import_module(PACKAGE + ".utils")
 audio_api = importlib.import_module(PACKAGE + ".audio_api_manager")
 audio_router = importlib.import_module(PACKAGE + ".audio_router")
+file_api = importlib.import_module(PACKAGE + ".file_api_manager")
+file_inputs = importlib.import_module(PACKAGE + ".file_inputs")
+file_local = importlib.import_module(PACKAGE + ".file_local_tools")
+file_router = importlib.import_module(PACKAGE + ".file_router")
 image_router = importlib.import_module(PACKAGE + ".image_router")
 capabilities = importlib.import_module(PACKAGE + ".generation_capabilities")
 model_capability_helpers = importlib.import_module(PACKAGE + ".model_capabilities")
@@ -152,6 +156,7 @@ def plugin_class():
         "BillingError": importlib.import_module(PACKAGE + ".billing").BillingError,
         "billed_call": importlib.import_module(PACKAGE + ".billing").billed_call,
         "AUDIO": capabilities.AUDIO,
+        "FILE": capabilities.FILE,
         "IMAGE": capabilities.IMAGE,
         "supplied": capabilities.supplied,
         "validate_options": capabilities.validate_options,
@@ -160,6 +165,17 @@ def plugin_class():
         "configured_capabilities": capabilities.configured_capabilities,
         "select_route": router.select_route,
         "select_audio_route": audio_router.select_audio_route,
+        "select_file_route": file_router.select_file_route,
+        "FileApiManager": file_api.FileApiManager,
+        "FileResult": file_api.FileResult,
+        "CollectedFile": file_inputs.CollectedFile,
+        "collect_file_materials": file_inputs.collect_file_materials,
+        "local_engine_status": file_local.local_engine_status,
+        "FILE_TARGET_LABELS": file_router.FILE_TARGET_LABELS,
+        "FILE_TOOL_MODE_LABELS": file_router.FILE_TOOL_MODE_LABELS,
+        "FileOptions": file_router.FileOptions,
+        "normalize_target_format": file_router.normalize_target_format,
+        "parse_file_materials": file_router.parse_file_materials,
         "MessageChain": MessageChain,
         "Video": Video,
         "Image": Image,
@@ -213,8 +229,12 @@ class VideoPluginTest(unittest.IsolatedAsyncioTestCase):
         self.plugin.conf = {"model": "image", "llm_cooldown_seconds": 0}
         self.plugin.video_conf = {"model": "video", "llm_cooldown_seconds": 0}
         self.plugin.audio_conf = {"model": "audio", "llm_cooldown_seconds": 0}
+        self.plugin.file_conf = {"model": "file", "llm_cooldown_seconds": 0}
         self.plugin.audio_mgr = SimpleNamespace(
             _session=None, prepare=lambda *args, **kwargs: None
+        )
+        self.plugin.file_mgr = SimpleNamespace(
+            _session=None, prepare=lambda *args, **kwargs: ("builtin", {})
         )
         self.plugin._llm_last_call = {}
         self.plugin._video_collections = {}

@@ -76,7 +76,13 @@ class PluginContractTest(unittest.TestCase):
         self.assertEqual(image_schema["prompt_list"]["default"], [])
         self.assertEqual(
             set(schema),
-            {"global_settings", "image_settings", "video_settings", "audio_settings"},
+            {
+                "global_settings",
+                "image_settings",
+                "video_settings",
+                "audio_settings",
+                "file_settings",
+            },
         )
         self.assertNotIn("billing_prices", schema["global_settings"]["items"])
         self.assertNotIn("result_image_download_retries", image_schema)
@@ -95,7 +101,13 @@ class PluginContractTest(unittest.TestCase):
         visible = [name for name, node in schema.items() if not node.get("invisible")]
         self.assertEqual(
             visible,
-            ["global_settings", "image_settings", "video_settings", "audio_settings"],
+            [
+                "global_settings",
+                "image_settings",
+                "video_settings",
+                "audio_settings",
+                "file_settings",
+            ],
         )
         self.assertNotIn("仅generic模式", json.dumps(schema, ensure_ascii=False))
 
@@ -103,7 +115,7 @@ class PluginContractTest(unittest.TestCase):
         main = (ROOT / "main.py").read_text(encoding="utf-8")
         api = (ROOT / "api_manager.py").read_text(encoding="utf-8")
         schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
-        self.assertEqual(main.count("@filter.llm_tool"), 4)
+        self.assertEqual(main.count("@filter.llm_tool"), 5)
         self.assertIn('@filter.llm_tool(name="generate_image")', main)
         self.assertIn("async def generate_image(", main)
         for field in (
