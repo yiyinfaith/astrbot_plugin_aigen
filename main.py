@@ -1429,7 +1429,8 @@ class ImageGeneratorPlugin(Star):
         elif collection is None:
             return [
                 Plain(
-                    f"没有正在收集的材料，或本次收集已超时取消；请先发送 /生{label}。"
+                    # /生成 and /取消 alone do not say which kind was meant.
+                    "没有正在收集的材料，或本次收集已超时取消；请先发送 /生视频、/生音频 或 /生文件 开始录入。"
                 )
             ]
         elif monotonic() >= collection["deadline"]:
