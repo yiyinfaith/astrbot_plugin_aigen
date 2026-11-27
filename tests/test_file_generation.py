@@ -429,8 +429,8 @@ class FileCollectionAndPluginFlowTest(unittest.IsolatedAsyncioTestCase):
                 ),
             )
 
-            # 1. Start collection via /Word
-            e_start = behavior.Event([], text="/Word")
+            # 1. Start collection via /生文件 with Word as the target format
+            e_start = behavior.Event([], text="/生文件")
             res = await plugin._collect_video_request(
                 e_start, "", start=True, kind="file", file_target="word"
             )
