@@ -2761,7 +2761,7 @@
                 "description": "生文件接口地址",
                 "type": "string",
                 "default": "",
-                "hint": "非自定义模式只填基础地址，例如 https://api.yiyinfaith.com（自动补全路径）；Gemini 官方模式可留空。"
+                "hint": "非自定义模式只填基础地址，例如 https://api.example.com（自动补全路径）；Gemini 官方模式可留空。"
             },
             "api_keys": {
                 "description": "生文件 API Keys",
