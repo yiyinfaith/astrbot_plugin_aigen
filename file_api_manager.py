@@ -360,6 +360,10 @@ class FileApiManager(VideoApiManager):
         elif mode == "openai_response":
             path = "/v1/responses"
         elif mode == "gemini_official":
+            if effective.get("use_stream"):
+                # Server-sent events keep a long sandbox turn's connection alive.
+                path = f"/v1beta/models/{quote(model, safe='')}:streamGenerateContent"
+                return urlunsplit((parsed.scheme, parsed.netloc, root + path, "alt=sse", ""))
             path = f"/v1beta/models/{quote(model, safe='')}:generateContent"
         else:
             raise VideoError(f"不支持的生文件接口模式：{mode}")
@@ -1242,8 +1246,12 @@ class FileApiManager(VideoApiManager):
                 "messages": messages,
                 "tools": oai_tools,
                 "tool_choice": "auto",
-                "stream": False,
+                # Streamed, a long turn keeps the connection alive (a CDN in front of the
+                # gateway cuts a silent one, e.g. Cloudflare after 100–125 s).
+                "stream": bool(effective.get("use_stream", False)),
             }
+            if body["stream"]:
+                body["stream_options"] = {"include_usage": True}
             for opt in ("temperature", "top_p", "max_tokens"):
                 if opt in effective and effective[opt] is not None:
                     body[opt] = effective[opt]
@@ -1358,7 +1366,7 @@ class FileApiManager(VideoApiManager):
                 "instructions": system_prompt,
                 "input": items,
                 "tools": resp_tools,
-                "stream": False,
+                "stream": bool(effective.get("use_stream", False)),
             }
             for src, dst in (
                 ("temperature", "temperature"),
