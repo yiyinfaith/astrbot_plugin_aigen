@@ -299,6 +299,8 @@ async def collect_file_materials(
         elif not files_in_chain:
             raise VideoError("平台未返回文件数据，请重新发送文件。")
 
+    image_files: list = []
+
     async def visit(segments, visited_reply: bool = False):
         for seg in segments:
             seg_type = type(seg).__name__
@@ -314,41 +316,51 @@ async def collect_file_materials(
                         visited_reply=True,
                     )
             elif seg_type == "File":
-                source = await _resolve_file_url_or_path(seg, event, image_manager)
-                explicit_name = (
-                    getattr(seg, "name", "")
-                    or getattr(seg, "file_name", "")
-                    or Path(urlsplit(_component_source(seg)).path).name
-                    or (
-                        Path(urlsplit(source).path).name
-                        if source and not source.startswith(("data:", "base64://"))
-                        else ""
-                    )
-                )
-                name = sanitize_upload_name(explicit_name, fallback="attachment.bin")
-                if not source:
-                    raise VideoError(f"平台无法读取文件「{name}」，请重新发送。")
-                raw_bytes, header_mime = await _read_source_bytes(
-                    source,
-                    max_bytes=max_bytes,
-                    proxy=proxy,
-                    timeout=timeout,
-                )
-                mime = guess_mime_type(
-                    name,
-                    raw_bytes,
-                    fallback=header_mime
-                    or getattr(seg, "content_type", "")
-                    or getattr(seg, "mime_type", ""),
-                )
-                if mime in RASTER_IMAGE_MIMES or (
-                    not mime.startswith("image/svg") and _is_image_file(seg, name)
-                ):
-                    collected_images.append(raw_bytes)
-                else:
-                    collected_files.append(
-                        CollectedFile(name=name, mime=mime, data=raw_bytes, source=source)
-                    )
+                # An image sent as a file is read once, by the image extraction below (it reads
+                # such File segments too, possibly re-encoded, so byte comparison cannot pair them).
+                is_image = getattr(image_manager, "_is_image_component", None)
+                if callable(is_image) and is_image(seg):
+                    image_files.append(seg)
+                    continue
+                await read_file(seg)
+
+    async def read_file(seg):
+        """Read one File segment into the collected files or images."""
+        source = await _resolve_file_url_or_path(seg, event, image_manager)
+        explicit_name = (
+            getattr(seg, "name", "")
+            or getattr(seg, "file_name", "")
+            or Path(urlsplit(_component_source(seg)).path).name
+            or (
+                Path(urlsplit(source).path).name
+                if source and not source.startswith(("data:", "base64://"))
+                else ""
+            )
+        )
+        name = sanitize_upload_name(explicit_name, fallback="attachment.bin")
+        if not source:
+            raise VideoError(f"平台无法读取文件「{name}」，请重新发送。")
+        raw_bytes, header_mime = await _read_source_bytes(
+            source,
+            max_bytes=max_bytes,
+            proxy=proxy,
+            timeout=timeout,
+        )
+        mime = guess_mime_type(
+            name,
+            raw_bytes,
+            fallback=header_mime
+            or getattr(seg, "content_type", "")
+            or getattr(seg, "mime_type", ""),
+        )
+        if mime in RASTER_IMAGE_MIMES or (
+            not mime.startswith("image/svg") and _is_image_file(seg, name)
+        ):
+            collected_images.append(raw_bytes)
+        else:
+            collected_files.append(
+                CollectedFile(name=name, mime=mime, data=raw_bytes, source=source)
+            )
 
     await visit(chain)
 
@@ -372,5 +384,10 @@ async def collect_file_materials(
                     existing.add(img)
     except Exception as exc:  # noqa: BLE001
         logger.debug("Image extraction during file collection skipped: %s", exc)
+        event_images = []
+    # The extraction read none of them: read the image files as files, so none is lost.
+    if image_files and not event_images:
+        for seg in image_files:
+            await read_file(seg)
 
     return collected_files, collected_images

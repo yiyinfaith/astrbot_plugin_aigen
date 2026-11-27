@@ -65,5 +65,49 @@ class AvaFileLinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema["file_settings"]["items"]["request_timeout"]["default"], 600)
 
 
+file_inputs = importlib.import_module(behavior.PACKAGE + ".file_inputs")
+
+
+class ImageSentAsFileTest(unittest.IsolatedAsyncioTestCase):
+    def manager(self, extracted):
+        segment = behavior.File(name="表格.png", url="https://example.com/表格.png")
+
+        class Manager:
+            proxy = None
+
+            def _event_chain(self, event):
+                return [segment]
+
+            @staticmethod
+            def _is_image_component(seg):
+                return seg is segment
+
+            async def extract_images_from_event(self, *args, **kwargs):
+                return list(extracted)
+
+        return Manager()
+
+    async def test_an_image_file_is_counted_once(self):
+        # The extraction re-encodes the picture: its bytes differ from the file's own.
+        files, images = await file_inputs.collect_file_materials(
+            object(), self.manager([b"re-encoded"])
+        )
+        self.assertEqual(files, [])
+        self.assertEqual(images, [b"re-encoded"])
+
+    async def test_the_file_is_read_when_the_extraction_finds_nothing(self):
+        original_resolve = file_inputs._resolve_file_url_or_path
+        original_read = file_inputs._read_source_bytes
+        file_inputs._resolve_file_url_or_path = AsyncMock(return_value="https://example.com/表格.png")
+        file_inputs._read_source_bytes = AsyncMock(return_value=(b"\x89PNG\r\n\x1a\nrest", "image/png"))
+        try:
+            files, images = await file_inputs.collect_file_materials(object(), self.manager([]))
+        finally:
+            file_inputs._resolve_file_url_or_path = original_resolve
+            file_inputs._read_source_bytes = original_read
+        self.assertEqual(files, [])
+        self.assertEqual(images, [b"\x89PNG\r\n\x1a\nrest"])
+
+
 if __name__ == "__main__":
     unittest.main()
