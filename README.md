@@ -11,7 +11,7 @@ AstrBot 的生图、生视频、生音频、生文件插件：按输入材料自
 ## 快速开始
 
 1. 安装插件后进入 **AstrBot WebUI → 插件 → AIGen → 配置**。
-2. 在 🎨 生图 / 🎬 生视频 / 🎵 生音频 设置中选择接口格式，填写接口地址和 API Keys（生音频地址与 Keys 留空时跟随生视频）。
+2. 在 🎨 生图 / 🎬 生视频 / 🎵 生音频 / 📄 生文件 设置中选择接口格式，填写接口地址和 API Keys（生音频地址与 Keys 留空时跟随生视频）。
 3. 检查各「自动路由模型」中的模型 ID，留空的路线不会提交任务。
 4. 需要收费时，进入 **插件 → AIGen → 管理中心** 设置模型价格并生成卡密；不设置价格则全部免费。
 
@@ -38,7 +38,7 @@ AstrBot 的生图、生视频、生音频、生文件插件：按输入材料自
 
 ## 使用说明
 
-### 录入流程（视频、音频）
+### 录入流程（视频、音频、文件）
 
 1. 发送启动指令，Bot 提示开始录入及剩余秒数。
 2. 依次发送文字、图片、QQ 语音、视频或文件（也可引用），期间不逐条回复；多段文字按顺序合并为一个提示词。
@@ -94,13 +94,21 @@ AstrBot 的生图、生视频、生音频、生文件插件：按输入材料自
 
 ### 文件（Word / Excel / PPT / PDF）
 
-生文件与生视频、生音频共用同一套交互式材料录入流程（启动命令 → 发文字/文件/图片 → 可选 `/设置` → `/生成`），不被动拦截群文件，临时文件处理完成后自动回收。
+生文件与生视频、生音频共用同一套交互式材料录入流程（启动命令 → 发文字/文件/图片 → 可选 `/设置` → `/生成`），不被动拦截群文件，支持多种文档、数据文件与图片混合输入，临时文件处理完成后自动回收。`/Word`、`/Excel`、`/PPT`、`/PDF` 均不区分大小写。
+
+| 启动方式 | 材料 | 说明 |
+| --- | --- | --- |
+| `/生文件`（`/生成文件`、`/文件`） | 提示词 + 任意文档/数据文件/图片（支持混合） | 自动根据提示词意图判断输出格式（`auto`） |
+| `/Word` | 提示词（可附带参考文档/数据/图片） | 生成、整理或转换 Word（`.docx`）文档 |
+| `/Excel` | 提示词（可附带参考文档/表格/PDF） | 生成、分析或转换 Excel（`.xlsx`）表格 |
+| `/PPT` | 提示词（可附带参考文档/大纲/图片） | 生成、提炼或转换 PPT（`.pptx`）演示文稿 |
+| `/PDF` | 提示词 + 文档，或直接发 Office 文件 | 生成或转换 PDF（本地模式下纯互转走零 Token 直转） |
+| `/PDF状态`（`/文件能力`） | 无（直接执行，无需 `/生成`） | 查看当前工具模式、配置模型与本地引擎状态 |
 
 - **双工具模式切换**（可在「📄 生文件设置」配置默认值，也可录入中通过 `/设置` 单次切换）：
   - **模型内置工具（沙盒，`builtin`）**：直接把收集的文字、文档文件与图片传给配置的模型（如通过 [AVA](https://github.com/yiyinfaith/api-via-acp) 接入的 `gemini-4-hydrogen` 或支持代码执行沙盒的 Gemini/OpenAI 模型），由模型内置沙盒完成处理并返回文件附件、链接或分析文本。
-  - **本地工具（`local`）**：由配置的模型通过多轮 Function Calling 调用内置本地引擎（Node 结构化 Word/PPT 渲染器、`python-docx`、`openpyxl`、`python-pptx`、LibreOffice Office→PDF、`pdf2docx` / `pdfplumber` / `PyMuPDF` PDF→Office 与首页预览图）；仅上传文档且仅做纯格式互转（如 `/PDF` 转 PDF）时直接本地零 Token 执行。
+  - **本地工具（`local`）**：由配置的模型通过多轮 Function Calling 调用内置本地引擎（Node 结构化 Word/PPT 渲染器、`python-docx`、`openpyxl`、`python-pptx`、LibreOffice Office→PDF、`pdf2docx` / `pdfplumber` / `PyMuPDF` PDF→Office 与首页预览图）；仅上传文档且仅做纯格式互转时直接本地零 Token 执行。
 - **WebUI 模型定价**：生文件使用独立的接口与模型配置，可在 **管理中心 → 模型定价** 中按模型 ID 配置按 Token（`p * x + c * y`）或按次（`fixed(...)`）价格，以及 `input_files` 输入文件数量范围。
-- **第三方致谢**：本地 Office/PDF 引擎核心整合自 [Clhikari/astrbot_plugin_office_assistant](https://github.com/Clhikari/astrbot_plugin_office_assistant)（v1.9.2，AGPL-3.0），详情见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 配置教程
 
@@ -282,7 +290,8 @@ len <= 32000
 | `generate_image` | 生图；可设尺寸、比例、画质、背景、格式、数量、`seed`、`temperature` 等，`use_message_media` 控制是否使用消息中的图片 |
 | `generate_video` | 生视频；可设时长、比例、分辨率、参考模式、种子、声音、水印及 DashScope / Seedance 专有参数 |
 | `generate_audio` | 生音频；参数 `text`、`mode`、`audio_type`，可设音色、语速、格式、语言及 MiniMax / IndexTTS-2 情感参数 |
-| `get_generation_capabilities` | 查询已配置路线、模型、支持参数与默认值，`media_type` 为 `image` / `video` / `audio` / `all`，只查询不生成 |
+| `generate_file` | 生文件；参数 `prompt`、`target_format`（`auto`/`word`/`excel`/`ppt`/`pdf`）、`tool_mode`（`builtin`/`local`）、`word_theme`、`enable_preview`，自动读取当前/引用消息里的文件与图片 |
+| `get_generation_capabilities` | 查询已配置路线、模型、支持参数与默认值，`media_type` 为 `image` / `video` / `audio` / `file` / `all`，只查询不生成 |
 
 工具成功时只发送成品，冷却时间由 `llm_cooldown_seconds` 控制。
 
@@ -298,3 +307,7 @@ len <= 32000
 ## 参考与许可
 
 项目：[yiyinfaith/astrbot_plugin_aigen](https://github.com/yiyinfaith/astrbot_plugin_aigen)。配置、消息组件和函数工具依照 AstrBot 当前开发文档实现。视频适配参考 [AutoDL API](https://github.com/yiyinfaith/new-api-plugin-autodl/blob/main/API.md) 和 [Seedance 创建任务文档](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)。遵守本仓库许可证及上游服务的使用要求。
+
+## 致谢
+
+- 本地 Office / PDF 处理引擎核心整合自 [Clhikari/astrbot_plugin_office_assistant](https://github.com/Clhikari/astrbot_plugin_office_assistant)（v1.9.2，AGPL-3.0），完整第三方组件与许可说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
