@@ -1906,11 +1906,15 @@ class ImageGeneratorPlugin(Star):
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Preview image delivery failed: %s", exc)
 
+        # A file that failed to send still has the link it was downloaded from.
+        sources = dict(result.source_urls)
+        failed_links = [f"{name}：{sources[name]}" for name in failed_files if name in sources]
+        failed_files = [name for name in failed_files if name not in sources]
         if tool_call:
             delivery = (
                 "sent"
                 if sent_files
-                else ("fallback" if result.fallback_urls else "text_only")
+                else ("fallback" if result.fallback_urls or failed_links else "text_only")
             )
             payload: dict[str, Any] = {
                 "status": "completed",
@@ -1921,8 +1925,8 @@ class ImageGeneratorPlugin(Star):
                 payload["files"] = sent_files
             if failed_files:
                 payload["failed_files"] = failed_files
-            if result.fallback_urls:
-                payload["fallback_urls"] = list(result.fallback_urls)
+            if result.fallback_urls or failed_links:
+                payload["fallback_urls"] = list(result.fallback_urls) + failed_links
             if result.text:
                 payload["text"] = result.text[:4000]
             return [Plain(json.dumps(payload, ensure_ascii=False))]
@@ -1935,6 +1939,8 @@ class ImageGeneratorPlugin(Star):
                 "以下文件未能在本地下载，请使用原链接获取：\n"
                 + "\n".join(result.fallback_urls)
             )
+        if failed_links:
+            notes.append("以下文件发送失败，请使用原链接下载：\n" + "\n".join(failed_links))
         if failed_files:
             notes.append("以下文件发送失败，请联系管理员查看日志：" + "、".join(failed_files))
         if self.file_conf.get("show_model_info", False):

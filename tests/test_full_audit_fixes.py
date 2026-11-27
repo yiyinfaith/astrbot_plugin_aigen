@@ -251,7 +251,7 @@ class FullAuditFixRegressionTest(unittest.IsolatedAsyncioTestCase):
         b64 = base64.b64encode(b"hello file").decode("ascii")
         with tempfile.TemporaryDirectory() as tmp:
             mgr = file_api.FileApiManager({"model": "m"}, Path(tmp))
-            text, paths, _ = await mgr._extract_builtin_outputs(
+            text, paths, _, _ = await mgr._extract_builtin_outputs(
                 data={
                     "choices": [
                         {

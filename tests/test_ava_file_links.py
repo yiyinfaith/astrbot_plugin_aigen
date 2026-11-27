@@ -6,6 +6,7 @@ import importlib
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -29,13 +30,14 @@ class AvaFileLinkTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             mgr = file_api.FileApiManager({"model": "m"}, Path(tmp))
             mgr._download_artifact = AsyncMock(return_value=(b"PK\x03\x04pptx", "application/octet-stream"))
-            text, paths, fallback = await mgr._extract_builtin_outputs(
+            text, paths, fallback, sources = await mgr._extract_builtin_outputs(
                 data={"choices": [{"message": {"content": answer}}]},
                 outputs_dir=Path(tmp),
                 effective={"interface_mode": "openai_chat", "max_file_size_mb": 5},
             )
         self.assertEqual([p.name for p in paths], ["年度总结.pptx"])
         self.assertEqual(fallback, [])
+        self.assertEqual(sources, {"年度总结.pptx": LINK})
         self.assertNotIn("http", text)
         self.assertTrue(text.startswith("已为您生成演示文稿：年度总结.pptx"))
         self.assertTrue(text.endswith("- 封面"))
@@ -45,7 +47,7 @@ class AvaFileLinkTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             mgr = file_api.FileApiManager({"model": "m"}, Path(tmp))
             mgr._download_artifact = AsyncMock(side_effect=[(b"PK\x03\x04", ""), None])
-            text, paths, fallback = await mgr._extract_builtin_outputs(
+            text, paths, fallback, sources = await mgr._extract_builtin_outputs(
                 data={"choices": [{"message": {"content": answer}}]},
                 outputs_dir=Path(tmp),
                 effective={"interface_mode": "openai_chat", "max_file_size_mb": 5},
@@ -106,6 +108,58 @@ class FileStreamKeepaliveTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mgr.file_endpoint(base), "https://gw.example.com/v1beta/models/gemini-x:generateContent")
 
 
+class StreamedToolCallTest(unittest.TestCase):
+    def merged(self, deltas):
+        sse = "".join(
+            "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [d]}}]}) + "\n\n" for d in deltas
+        )
+        return file_api.FileApiManager._parse_sse_response("openai_chat", sse)["choices"][0]["message"]["tool_calls"]
+
+    def test_a_name_repeated_in_every_delta_is_one_name(self):
+        calls = self.merged([
+            {"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": '{"filen'}},
+            {"index": 0, "function": {"name": "read_file", "arguments": 'ame": "a.docx"}'}},
+        ])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "read_file")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"filename": "a.docx"})
+
+    def test_fragments_without_an_index_continue_the_open_call(self):
+        calls = self.merged([
+            {"id": "c1", "function": {"name": "read_file", "arguments": '{"a"'}},
+            {"function": {"arguments": ': 1}'}},
+            {"id": "c2", "function": {"name": "list_files", "arguments": "{}"}},
+        ])
+        self.assertEqual([c["function"]["name"] for c in calls], ["read_file", "list_files"])
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"a": 1})
+
+
+class FailedDeliveryKeepsTheLinkTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_file_that_fails_to_send_gives_its_download_link_back(self):
+        class Event(behavior.Event):
+            async def send(self, result):
+                if result and type(result[0]).__name__ == "File":
+                    raise RuntimeError("upload rejected")
+                self.sent.append(result)
+
+        plugin = types.SimpleNamespace(file_conf={"file_delivery_retries": 1})
+        with tempfile.TemporaryDirectory() as tmp:
+            done, lost = Path(tmp) / "年度总结.pptx", Path(tmp) / "本地.docx"
+            done.write_bytes(b"PK"), lost.write_bytes(b"PK")
+            result = file_api.FileResult(paths=(done, lost), text="已生成", source_urls=((done.name, LINK),))
+            event = Event([])
+            await behavior.plugin_class()._deliver_file_outputs(plugin, event, result)
+            summary = event.sent[-1][0].text
+            self.assertIn("以下文件发送失败，请使用原链接下载：\n年度总结.pptx：" + LINK, summary)
+            self.assertIn("请联系管理员查看日志：本地.docx", summary)
+            event = Event([])
+            payload = json.loads((await behavior.plugin_class()._deliver_file_outputs(
+                plugin, event, result, tool_call=True))[0].text)
+            self.assertEqual(payload["delivery"], "fallback")
+            self.assertEqual(payload["fallback_urls"], ["年度总结.pptx：" + LINK])
+            self.assertEqual(payload["failed_files"], ["本地.docx"])
+
+
 file_inputs = importlib.import_module(behavior.PACKAGE + ".file_inputs")
 
 
@@ -135,6 +189,28 @@ class ImageSentAsFileTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(files, [])
         self.assertEqual(images, [b"re-encoded"])
+
+    async def test_an_image_file_the_extraction_cannot_open_is_read_as_a_file(self):
+        # Another image is extracted, but this file's source needs the platform's file lookup.
+        manager = self.manager([b"other"])
+        manager._image_component_source = staticmethod(lambda seg: "file-token")
+        manager._is_probably_valid_source = staticmethod(lambda src: src.startswith("https://"))
+
+        async def unresolved(event, source):
+            return ""
+
+        manager._resolve_image_source = unresolved
+        original_resolve = file_inputs._resolve_file_url_or_path
+        original_read = file_inputs._read_source_bytes
+        file_inputs._resolve_file_url_or_path = AsyncMock(return_value="https://example.com/表格.png")
+        file_inputs._read_source_bytes = AsyncMock(return_value=(b"\x89PNG\r\n\x1a\nfile", "image/png"))
+        try:
+            files, images = await file_inputs.collect_file_materials(object(), manager)
+        finally:
+            file_inputs._resolve_file_url_or_path = original_resolve
+            file_inputs._read_source_bytes = original_read
+        self.assertEqual(files, [])
+        self.assertEqual(images, [b"\x89PNG\r\n\x1a\nfile", b"other"])
 
     async def test_the_file_is_read_when_the_extraction_finds_nothing(self):
         original_resolve = file_inputs._resolve_file_url_or_path
