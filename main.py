@@ -45,7 +45,6 @@ from .config_manager import media_attempts, media_config
 from .data_manager import DataManager
 from .file_api_manager import FileApiManager, FileResult
 from .file_inputs import CollectedFile, collect_file_materials
-from .file_local_tools import local_engine_status
 from .file_router import (
     FILE_TARGET_LABELS,
     FILE_TOOL_MODE_LABELS,
@@ -1053,8 +1052,6 @@ class ImageGeneratorPlugin(Star):
         """Match a file generation command (/生文件 /文件 /Word /Excel /PPT /PDF)."""
         text = self._clean_message(raw)
         if not text:
-            return None
-        if text in {"PDF状态", "pdf状态", "文件能力"}:
             return None
         lower_text = text.lower()
         prefixes: dict[str, str] = dict(self._FILE_COMMANDS)
@@ -2414,34 +2411,6 @@ class ImageGeneratorPlugin(Star):
         )
         if result:
             yield event.chain_result(result)
-
-    @filter.command("PDF状态", alias={"pdf状态", "文件能力"}, prefix_optional=False)
-    async def pdf_status_command(self, event: AstrMessageEvent):
-        """查看生文件当前工具模式、模型与本地 Office/PDF 引擎状态。用法：/PDF状态。"""
-        if error := self._register_user(event):
-            yield event.chain_result([Plain(error)])
-            return
-        event.stop_event()
-        status = await asyncio.to_thread(local_engine_status)
-        mode = str(self.file_conf.get("tool_mode", "builtin") or "builtin")
-        model = str(self.file_conf.get("model", "") or "未配置")
-        yes_no = lambda v: "可用" if v else "不可用"
-        lines = [
-            "📄 生文件能力状态",
-            f"功能开关：{'已开启' if self.file_conf.get('enabled', True) else '已关闭'}",
-            f"当前工具模式：{FILE_TOOL_MODE_LABELS.get(mode, mode)}",
-            f"配置模型：{model}（接口：{self.file_conf.get('interface_mode', 'openai_chat')}）",
-            "--- 本地工具引擎 ---",
-            f"Node 结构化 Word/PPT 渲染器：{yes_no(status['node_renderer'])}",
-            f"Word (python-docx)：{yes_no(status['python_docx'])}",
-            f"Excel (openpyxl)：{yes_no(status['openpyxl'])}（脚本执行：{'开启' if (self.file_conf.get('excel') or {}).get('allow_local_excel_script') else '关闭'}）",
-            f"PPT (python-pptx)：{yes_no(status['python_pptx'])}",
-            f"Office → PDF：{yes_no(status['office_to_pdf'])}（后端：{status['office_to_pdf_backend']}）",
-            f"PDF → Word：{yes_no(status['pdf_to_word'])}（后端：{status['pdf_to_word_backend']}）",
-            f"PDF → Excel：{yes_no(status['pdf_to_excel'])}（后端：{status['pdf_to_excel_backend']}）",
-            f"PDF 预览/转图 (PyMuPDF)：{yes_no(status['pymupdf'])}",
-        ]
-        yield event.chain_result([Plain("\n".join(lines))])
 
     @filter.llm_tool(name="generate_file")
     async def generate_file(

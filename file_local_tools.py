@@ -188,7 +188,7 @@ def _render_document_python_fallback(document: Any, output_path: Path, default_f
 
 
 def local_engine_status() -> dict[str, Any]:
-    """Inspect installed Python/Node/LibreOffice capabilities for /PDF状态."""
+    """Inspect installed Python/Node/LibreOffice capabilities."""
     import importlib.util
 
     node_backend = NodeDocumentRenderBackend()

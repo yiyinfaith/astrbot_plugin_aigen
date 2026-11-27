@@ -4,6 +4,10 @@ pydantic
 python-docx
 openpyxl
 python-pptx
+xlrd
+pandas
 pdfplumber
 pdf2docx
 pymupdf
+docx2pdf; sys_platform == "win32"
+pywin32; sys_platform == "win32"

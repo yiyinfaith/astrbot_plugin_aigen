@@ -170,7 +170,6 @@ def plugin_class():
         "FileResult": file_api.FileResult,
         "CollectedFile": file_inputs.CollectedFile,
         "collect_file_materials": file_inputs.collect_file_materials,
-        "local_engine_status": file_local.local_engine_status,
         "FILE_TARGET_LABELS": file_router.FILE_TARGET_LABELS,
         "FILE_TOOL_MODE_LABELS": file_router.FILE_TOOL_MODE_LABELS,
         "FileOptions": file_router.FileOptions,

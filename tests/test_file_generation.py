@@ -489,7 +489,7 @@ class FileCollectionAndPluginFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("gemini-4-hydrogen", joined)
         self.assertIn("tool_mode", joined)
 
-    async def test_generate_file_llm_tool_and_pdf_status_command(self):
+    async def test_generate_file_llm_tool(self):
         plugin_cls = behavior.plugin_class()
         plugin = plugin_cls.__new__(plugin_cls)
         defaults = config_mgr.load_schema_defaults()
@@ -542,12 +542,6 @@ class FileCollectionAndPluginFlowTest(unittest.IsolatedAsyncioTestCase):
             ]
             self.assertEqual(out, ['{"status":"completed","media_type":"file","delivery":"sent"}'])
             self.assertTrue(any(type(seg).__name__ == "File" for chain in ev.sent for seg in chain))
-
-            ev_status = behavior.Event([], text="/PDF状态")
-            status_msgs = [item async for item in plugin.pdf_status_command(ev_status)]
-            self.assertEqual(len(status_msgs), 1)
-            self.assertIn("生文件能力状态", status_msgs[0][0].text)
-            self.assertIn("gemini-4-hydrogen", status_msgs[0][0].text)
 
 
 if __name__ == "__main__":

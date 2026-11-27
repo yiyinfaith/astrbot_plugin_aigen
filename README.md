@@ -25,7 +25,6 @@ AstrBot 的生图、生视频、生音频、生文件插件：按输入材料自
 | `/生音频 朗读\|提示词 [类型]`、`/音频 ...` | 开始录入音频材料，类型见[音频](#音频) |
 | `/生文件`、`/生成文件`、`/文件` | 开始录入文件处理/生成材料（自动判断格式） |
 | `/Word`、`/Excel`、`/PPT`、`/PDF` | 按指定格式开始录入文件材料（不区分大小写） |
-| `/PDF状态`、`/文件能力` | 查看当前生文件工具模式、模型与本地引擎状态 |
 | `/生成` | 提交已录入的材料 |
 | `/设置`、`/设置重置` | 录入中修改 / 清除本次详细参数 |
 | `/清除失败项` | 清除读取失败的材料，保留已成功的部分 |
@@ -103,11 +102,20 @@ AstrBot 的生图、生视频、生音频、生文件插件：按输入材料自
 | `/Excel` | 提示词（可附带参考文档/表格/PDF） | 生成、分析或转换 Excel（`.xlsx`）表格 |
 | `/PPT` | 提示词（可附带参考文档/大纲/图片） | 生成、提炼或转换 PPT（`.pptx`）演示文稿 |
 | `/PDF` | 提示词 + 文档，或直接发 Office 文件 | 生成或转换 PDF（本地模式下纯互转走零 Token 直转） |
-| `/PDF状态`（`/文件能力`） | 无（直接执行，无需 `/生成`） | 查看当前工具模式、配置模型与本地引擎状态 |
 
 - **双工具模式切换**（可在「📄 生文件设置」配置默认值，也可录入中通过 `/设置` 单次切换）：
   - **模型内置工具（沙盒，`builtin`）**：直接把收集的文字、文档文件与图片传给配置的模型（如通过 [AVA](https://github.com/yiyinfaith/api-via-acp) 接入的 `gemini-4-hydrogen` 或支持代码执行沙盒的 Gemini/OpenAI 模型），由模型内置沙盒完成处理并返回文件附件、链接或分析文本。
   - **本地工具（`local`）**：由配置的模型通过多轮 Function Calling 调用内置本地引擎（Node 结构化 Word/PPT 渲染器、`python-docx`、`openpyxl`、`python-pptx`、LibreOffice Office→PDF、`pdf2docx` / `pdfplumber` / `PyMuPDF` PDF→Office 与首页预览图）；仅上传文档且仅做纯格式互转时直接本地零 Token 执行。
+- **依赖与 PDF 系统环境安装**：
+  - **Python 依赖自动安装**：`python-docx`、`openpyxl`、`python-pptx`、`xlrd`、`pandas`、`pdfplumber`、`pdf2docx`、`pymupdf`（以及 Windows 下的 `docx2pdf` / `pywin32`）均已写入 `requirements.txt`，安装或更新插件时由 AstrBot 自动安装，无需手动 `pip install`。
+  - **系统级软件（本地 Office → PDF 与首页预览必需）**：PDF 读取、PDF → Word/Excel 无需额外系统软件；若在**本地工具模式（`local`）**下使用 **Office → PDF** 或 **Office 首页预览图**，需在宿主机/容器安装 **LibreOffice**（使用 `builtin` 模式且未开启首页预览图时可跳过）：
+    - **Linux / Docker（Debian / Ubuntu）**：
+      ```bash
+      apt-get update && apt-get install -y libreoffice-writer libreoffice-calc libreoffice-impress fonts-noto-cjk
+      ```
+    - **Windows**：安装 [LibreOffice](https://www.libreoffice.org/)，或本机已安装 Microsoft Office（插件已自动通过 `requirements.txt` 安装 `docx2pdf` / `pywin32` 对接）。
+    - **macOS**：`brew install --cask libreoffice`。
+  - **可选增强（Node 结构化 Word/PPT 渲染器）**：若宿主机已安装 Node.js，可在 `office_engine/word_renderer_js` 目录执行 `npm ci && npm run build` 启用更精美的 Word/PPT 排版；未构建时自动降级为 Python 原生渲染，不影响正常生成。
 - **WebUI 模型定价**：生文件使用独立的接口与模型配置，可在 **管理中心 → 模型定价** 中按模型 ID 配置按 Token（`p * x + c * y`）或按次（`fixed(...)`）价格，以及 `input_files` 输入文件数量范围。
 
 ## 配置教程
