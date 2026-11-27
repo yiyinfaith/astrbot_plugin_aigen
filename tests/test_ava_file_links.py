@@ -65,6 +65,47 @@ class AvaFileLinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema["file_settings"]["items"]["request_timeout"]["default"], 600)
 
 
+class FileStreamKeepaliveTest(unittest.IsolatedAsyncioTestCase):
+    """A CDN in front of the gateway (Cloudflare: 100–125 s) cuts a silent request: with
+    use_stream every file request is streamed, so the gateway's heartbeats keep it open."""
+
+    async def run_loop(self, method, effective, reply):
+        bodies = []
+
+        async def post(url, eff, key, body):
+            bodies.append(body)
+            return reply
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = file_api.FileApiManager({"model": "m"}, Path(tmp))
+            mgr._post_model_json = post
+            await getattr(mgr, method)(
+                "https://gw.example.com/v1/x", {"model": "m", **effective}, "k", "sys", "做一份文档",
+                [], [], None, 3, file_api._UsageAccumulator(),
+            )
+        return bodies
+
+    async def test_local_tool_turns_follow_the_stream_switch(self):
+        chat = {"choices": [{"message": {"content": "完成"}}]}
+        on = await self.run_loop("_loop_openai_chat_tools", {"use_stream": True}, chat)
+        self.assertIs(on[0]["stream"], True)
+        self.assertEqual(on[0]["stream_options"], {"include_usage": True})
+        off = await self.run_loop("_loop_openai_chat_tools", {"use_stream": False}, chat)
+        self.assertIs(off[0]["stream"], False)
+        self.assertNotIn("stream_options", off[0])
+        responses = {"output": [{"type": "message", "content": [{"type": "output_text", "text": "完成"}]}]}
+        streamed = await self.run_loop("_loop_openai_responses_tools", {"use_stream": True}, responses)
+        self.assertIs(streamed[0]["stream"], True)
+
+    def test_gemini_requests_use_server_sent_events_when_streaming(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = file_api.FileApiManager({"model": "m"}, Path(tmp))
+            base = {"interface_mode": "gemini_official", "model": "gemini-x", "base_url": "https://gw.example.com"}
+            self.assertEqual(mgr.file_endpoint({**base, "use_stream": True}),
+                             "https://gw.example.com/v1beta/models/gemini-x:streamGenerateContent?alt=sse")
+            self.assertEqual(mgr.file_endpoint(base), "https://gw.example.com/v1beta/models/gemini-x:generateContent")
+
+
 file_inputs = importlib.import_module(behavior.PACKAGE + ".file_inputs")
 
 
