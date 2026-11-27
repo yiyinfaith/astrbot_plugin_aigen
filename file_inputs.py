@@ -319,10 +319,26 @@ async def collect_file_materials(
                 # An image sent as a file is read once, by the image extraction below (it reads
                 # such File segments too, possibly re-encoded, so byte comparison cannot pair them).
                 is_image = getattr(image_manager, "_is_image_component", None)
-                if callable(is_image) and is_image(seg):
+                if callable(is_image) and is_image(seg) and await extraction_reads(seg):
                     image_files.append(seg)
                     continue
                 await read_file(seg)
+
+    async def extraction_reads(seg) -> bool:
+        """Whether the image extraction can open this image file itself: a source that needs
+        the platform's file lookup is read here, as a file."""
+        source_of = getattr(image_manager, "_image_component_source", None)
+        valid = getattr(image_manager, "_is_probably_valid_source", None)
+        resolve = getattr(image_manager, "_resolve_image_source", None)
+        if not (callable(source_of) and callable(valid)):
+            return True
+        try:
+            source = source_of(seg)
+            if source and not valid(source) and callable(resolve):
+                source = await resolve(event, source)
+            return bool(source and valid(source))
+        except Exception:  # noqa: BLE001
+            return False
 
     async def read_file(seg):
         """Read one File segment into the collected files or images."""

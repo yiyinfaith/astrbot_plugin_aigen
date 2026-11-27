@@ -84,6 +84,8 @@ class FileResult:
     tool_mode: str = "builtin"
     task_id: str = ""
     fallback_urls: tuple[str, ...] = ()
+    # (file name, link it was downloaded from): the link is given back if the file fails to send.
+    source_urls: tuple[tuple[str, str], ...] = ()
     direct_local: bool = False
     completed: bool = True
 
@@ -602,7 +604,12 @@ class FileApiManager(VideoApiManager):
                 for tc in delta.get("tool_calls") or []:
                     if not isinstance(tc, dict):
                         continue
-                    idx = int(tc.get("index", len(tool_calls_by_idx)))
+                    try:
+                        idx = int(tc["index"])
+                    except (KeyError, TypeError, ValueError):
+                        # No index: a new id starts a call, anything else continues the last one.
+                        last = max(tool_calls_by_idx) if tool_calls_by_idx else -1
+                        idx = last + 1 if tc.get("id") or last < 0 else last
                     entry = tool_calls_by_idx.setdefault(
                         idx,
                         {
@@ -614,8 +621,10 @@ class FileApiManager(VideoApiManager):
                     if tc.get("id"):
                         entry["id"] = tc["id"]
                     fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        entry["function"]["name"] += str(fn["name"])
+                    name = str(fn.get("name") or "")
+                    # Some relays repeat the whole name in every delta.
+                    if name and name != entry["function"]["name"]:
+                        entry["function"]["name"] += name
                     if fn.get("arguments"):
                         entry["function"]["arguments"] += str(fn["arguments"])
         message: dict[str, Any] = {
@@ -810,7 +819,7 @@ class FileApiManager(VideoApiManager):
         outputs_dir = task_dir / "outputs"
         outputs_dir.mkdir(parents=True, exist_ok=True)
 
-        text, saved_paths, fallback_urls = await self._extract_builtin_outputs(
+        text, saved_paths, fallback_urls, source_urls = await self._extract_builtin_outputs(
             data=data,
             outputs_dir=outputs_dir,
             effective=effective,
@@ -842,6 +851,7 @@ class FileApiManager(VideoApiManager):
             tool_mode="builtin",
             task_id=str(data.get("id") or task_id),
             fallback_urls=tuple(fallback_urls),
+            source_urls=tuple(source_urls.items()),
             completed=True,
         )
 
@@ -994,6 +1004,7 @@ class FileApiManager(VideoApiManager):
         used_names: set[str] = set()
         seen_urls: set[str] = set()
         downloaded_urls: set[str] = set()
+        source_urls: dict[str, str] = {}
         max_bytes =max(1, int(effective.get("max_file_size_mb", 20) or 20)) * 1024 * 1024
 
         def unique_path(hint_name: str, mime: str, idx: int) -> Path:
@@ -1039,8 +1050,14 @@ class FileApiManager(VideoApiManager):
             await asyncio.to_thread(path.write_bytes, raw)
             saved_paths.append(path)
             downloaded_urls.add(remote_url)
+            source_urls[path.name] = remote_url
 
-        return _without_links(cleaned_text, downloaded_urls), saved_paths, fallback_urls
+        return (
+            _without_links(cleaned_text, downloaded_urls),
+            saved_paths,
+            fallback_urls,
+            source_urls,
+        )
 
     @staticmethod
     def _decode_inline_data(value: str, fallback_mime: str = "") -> tuple[bytes, str] | None:
