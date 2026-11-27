@@ -101,10 +101,6 @@ class ImageGeneratorPlugin(Star):
         "生文件": "auto",
         "生成文件": "auto",
         "文件": "auto",
-        "word": "word",
-        "excel": "excel",
-        "ppt": "ppt",
-        "pdf": "pdf",
     }
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -929,7 +925,7 @@ class ImageGeneratorPlugin(Star):
             return
         file_cmd = self._resolve_file_command(raw_text)
         file_enabled = getattr(self, "file_conf", {}).get("enabled", True)
-        # Never hijack common English/Chinese words (word/excel/ppt/pdf/文件) without a prefix.
+        # Never hijack the common word 文件 without a prefix.
         bare_file_allowed = (
             file_cmd is not None
             and not collection
@@ -1117,7 +1113,7 @@ class ImageGeneratorPlugin(Star):
             yield event.chain_result(result)
 
     def _resolve_file_command(self, raw: str) -> tuple[str, str] | None:
-        """Match a file generation command (/生文件 /文件 /Word /Excel /PPT /PDF)."""
+        """Match a file generation command (/生文件 /生成文件 /文件 and the configured prefixes)."""
         text = self._clean_message(raw)
         if not text:
             return None
@@ -2481,54 +2477,6 @@ class ImageGeneratorPlugin(Star):
         target, prompt = resolved if resolved else ("auto", "")
         result = await self._collect_video_request(
             event, prompt, start=True, kind="file", file_target=target
-        )
-        if result:
-            yield event.chain_result(result)
-
-    @filter.command("Word", alias={"word", "WORD"}, prefix_optional=False)
-    async def word_command(self, event: AstrMessageEvent):
-        """启动 Word 文档生成与处理材料录入。用法：/Word [需求说明]，最后发 /生成。"""
-        event.stop_event()
-        resolved = self._resolve_file_command(self._event_message_text(event))
-        _, prompt = resolved if resolved else ("word", "")
-        result = await self._collect_video_request(
-            event, prompt, start=True, kind="file", file_target="word"
-        )
-        if result:
-            yield event.chain_result(result)
-
-    @filter.command("Excel", alias={"excel", "EXCEL"}, prefix_optional=False)
-    async def excel_command(self, event: AstrMessageEvent):
-        """启动 Excel 表格生成与处理材料录入。用法：/Excel [需求说明]，最后发 /生成。"""
-        event.stop_event()
-        resolved = self._resolve_file_command(self._event_message_text(event))
-        _, prompt = resolved if resolved else ("excel", "")
-        result = await self._collect_video_request(
-            event, prompt, start=True, kind="file", file_target="excel"
-        )
-        if result:
-            yield event.chain_result(result)
-
-    @filter.command("PPT", alias={"ppt", "Ppt"}, prefix_optional=False)
-    async def ppt_command(self, event: AstrMessageEvent):
-        """启动 PPT 演示文稿生成与处理材料录入。用法：/PPT [需求说明]，最后发 /生成。"""
-        event.stop_event()
-        resolved = self._resolve_file_command(self._event_message_text(event))
-        _, prompt = resolved if resolved else ("ppt", "")
-        result = await self._collect_video_request(
-            event, prompt, start=True, kind="file", file_target="ppt"
-        )
-        if result:
-            yield event.chain_result(result)
-
-    @filter.command("PDF", alias={"pdf", "Pdf"}, prefix_optional=False)
-    async def pdf_command(self, event: AstrMessageEvent):
-        """启动 PDF 转换与处理材料录入。用法：/PDF [需求说明]，最后发 /生成。"""
-        event.stop_event()
-        resolved = self._resolve_file_command(self._event_message_text(event))
-        _, prompt = resolved if resolved else ("pdf", "")
-        result = await self._collect_video_request(
-            event, prompt, start=True, kind="file", file_target="pdf"
         )
         if result:
             yield event.chain_result(result)
