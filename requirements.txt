@@ -1,2 +1,9 @@
 aiohttp
 Pillow
+pydantic
+python-docx
+openpyxl
+python-pptx
+pdfplumber
+pdf2docx
+pymupdf

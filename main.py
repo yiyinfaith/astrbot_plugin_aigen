@@ -43,10 +43,22 @@ from .billing_commands import COMMANDS as BILLING_COMMANDS
 from .billing_commands import handle_command
 from .config_manager import media_attempts, media_config
 from .data_manager import DataManager
+from .file_api_manager import FileApiManager, FileResult
+from .file_inputs import CollectedFile, collect_file_materials
+from .file_local_tools import local_engine_status
+from .file_router import (
+    FILE_TARGET_LABELS,
+    FILE_TOOL_MODE_LABELS,
+    FileOptions,
+    normalize_target_format,
+    parse_file_materials,
+    select_file_route,
+)
 from .finance_store import FinanceStore
 from .finance_web import FinanceWebUI
 from .generation_capabilities import (
     AUDIO,
+    FILE,
     IMAGE,
     apply_menu_selection,
     build_menu,
@@ -84,6 +96,15 @@ class ImageGeneratorPlugin(Star):
     }
     _DRAW_COMMANDS: ClassVar[set[str]] = {"画图", "生图"}
     _VIDEO_COMMANDS: ClassVar[set[str]] = {"生视频", "生成视频", "视频"}
+    _FILE_COMMANDS: ClassVar[dict[str, str]] = {
+        "生文件": "auto",
+        "生成文件": "auto",
+        "文件": "auto",
+        "word": "word",
+        "excel": "excel",
+        "ppt": "ppt",
+        "pdf": "pdf",
+    }
 
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -98,6 +119,7 @@ class ImageGeneratorPlugin(Star):
         self.conf = media_config(config, "image")
         self.video_conf = media_config(config, "video")
         self.audio_conf = media_config(config, "audio")
+        self.file_conf = media_config(config, "file")
         self._refresh_model_capabilities()
         for name in ("base_url", "api_keys"):
             if not self.audio_conf.get(name):
@@ -110,6 +132,7 @@ class ImageGeneratorPlugin(Star):
         self._image_route_managers = {}
         self.video_mgr = VideoApiManager(self.video_conf, data_dir)
         self.audio_mgr = AudioApiManager(self.audio_conf, data_dir)
+        self.file_mgr = FileApiManager(self.file_conf, data_dir)
         self._cleanup_task = None
         self._llm_last_call: dict[tuple[str, str, str], float] = {}
         self._video_collections: dict[tuple[str, str, str], dict] = {}
@@ -133,13 +156,14 @@ class ImageGeneratorPlugin(Star):
                         mapping[model] = dict(ranges)
             except Exception:  # noqa: BLE001
                 logger.exception("Could not load model capability ranges")
-        for name in ("conf", "video_conf", "audio_conf"):
+        for name in ("conf", "video_conf", "audio_conf", "file_conf"):
             config = getattr(self, name, None)
             if isinstance(config, dict):
                 config["_model_capabilities"] = mapping
-        audio_manager = getattr(self, "audio_mgr", None)
-        if isinstance(getattr(audio_manager, "config", None), dict):
-            audio_manager.config["_model_capabilities"] = mapping
+        for mgr_name in ("audio_mgr", "file_mgr"):
+            manager = getattr(self, mgr_name, None)
+            if isinstance(getattr(manager, "config", None), dict):
+                manager.config["_model_capabilities"] = mapping
 
     async def initialize(self):
         """Load usage statistics and configured presets after plugin injection."""
@@ -176,7 +200,12 @@ class ImageGeneratorPlugin(Star):
                 await self._cleanup_task
             except asyncio.CancelledError:
                 pass
-        for manager in (self.api_mgr, self.video_mgr, getattr(self, "audio_mgr", None)):
+        for manager in (
+            self.api_mgr,
+            self.video_mgr,
+            getattr(self, "audio_mgr", None),
+            getattr(self, "file_mgr", None),
+        ):
             session = getattr(manager, "_session", None)
             if session is not None and not session.closed:
                 await session.close()
@@ -233,6 +262,33 @@ class ImageGeneratorPlugin(Star):
                     await asyncio.to_thread(cleanup_audio)
                 except OSError as exc:
                     logger.warning("Could not clean audio cache: %s", exc)
+            file_mgr = getattr(self, "file_mgr", None)
+            if file_mgr is not None:
+                import shutil
+
+                file_cutoff = (
+                    datetime.now(timezone.utc).timestamp()
+                    - max(1, int(getattr(self, "file_conf", {}).get("cache_hours", 24)))
+                    * 3600
+                )
+
+                def cleanup_files(cutoff=file_cutoff, manager=file_mgr):
+                    if not manager.data_dir.exists():
+                        return
+                    for entry in manager.data_dir.iterdir():
+                        try:
+                            if entry.stat().st_mtime < cutoff:
+                                if entry.is_dir():
+                                    shutil.rmtree(entry, ignore_errors=True)
+                                else:
+                                    entry.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+                try:
+                    await asyncio.to_thread(cleanup_files)
+                except OSError as exc:
+                    logger.warning("Could not clean file cache: %s", exc)
 
     def _bot_id(self, event: AstrMessageEvent) -> str:
         """Resolve the current bot ID for image extraction filtering."""
@@ -835,6 +891,25 @@ class ImageGeneratorPlugin(Star):
             if result:
                 yield event.chain_result(result)
             return
+        file_cmd = self._resolve_file_command(raw_text)
+        if file_cmd is not None and (
+            self._has_astrbot_prefix(event, raw_text)
+            or not getattr(self, "file_conf", {}).get(
+                "custom_prompt_need_prefix", True
+            )
+        ):
+            event.stop_event()
+            file_target, file_prompt = file_cmd
+            result = await self._collect_video_request(
+                event,
+                file_prompt,
+                start=True,
+                kind="file",
+                file_target=file_target,
+            )
+            if result:
+                yield event.chain_result(result)
+            return
         collection = self._video_collections.get(key)
         image_start = self._resolve_preset_prompt(raw_text, "image")
         if self._has_astrbot_prefix(event, raw_text) and (
@@ -974,6 +1049,27 @@ class ImageGeneratorPlugin(Star):
         if result:
             yield event.chain_result(result)
 
+    def _resolve_file_command(self, raw: str) -> tuple[str, str] | None:
+        """Match a file generation command (/生文件 /文件 /Word /Excel /PPT /PDF)."""
+        text = self._clean_message(raw)
+        if not text:
+            return None
+        if text in {"PDF状态", "pdf状态", "文件能力"}:
+            return None
+        lower_text = text.lower()
+        prefixes: dict[str, str] = dict(self._FILE_COMMANDS)
+        extra = getattr(self, "file_conf", {}).get("extra_prefix", ["生文件"])
+        if isinstance(extra, str):
+            extra = [extra]
+        for item in extra or []:
+            cleaned = str(item).strip().lstrip("/")
+            if cleaned:
+                prefixes.setdefault(cleaned.lower(), "auto")
+        for prefix in sorted(prefixes, key=len, reverse=True):
+            if lower_text == prefix or lower_text.startswith(prefix + " "):
+                return prefixes[prefix], text[len(prefix) :].strip()
+        return None
+
     def _resolve_audio_command(self, raw: str) -> str | None:
         """Match one audio prefix on a token boundary.
 
@@ -1094,7 +1190,13 @@ class ImageGeneratorPlugin(Star):
         self._video_collections.pop(key, None)
         if collection["timer"] is not asyncio.current_task():
             collection["timer"].cancel()
-        label = "音频" if collection.get("kind") == "audio" else "视频"
+        label = (
+            "音频"
+            if collection.get("kind") == "audio"
+            else "文件"
+            if collection.get("kind") == "file"
+            else "视频"
+        )
         try:
             await self.context.send_message(
                 key[0],
@@ -1110,7 +1212,21 @@ class ImageGeneratorPlugin(Star):
     ) -> dict:
         """Resolve a menu route before all required materials have arrived."""
         self._refresh_model_capabilities()
-        if collection["kind"] == "audio":
+        if collection["kind"] == "file":
+            options = parse_file_materials(
+                collection["text"], collection.get("file_target", "auto")
+            )
+            options.parameters = (
+                collection["parameters"] if parameters is None else parameters
+            )
+            _, effective = select_file_route(
+                self.file_conf,
+                options,
+                collection.get("files", []),
+                collection["images"],
+                validate_materials=False,
+            )
+        elif collection["kind"] == "audio":
             options = parse_audio_materials(
                 collection["text"], collection["audio_mode"]
             )
@@ -1172,6 +1288,7 @@ class ImageGeneratorPlugin(Star):
         kind="video",
         audio_mode="朗读",
         audio_type="",
+        file_target="auto",
     ) -> list[Any]:
         """Collect ordered messages and submit once after the finish command.
 
@@ -1198,8 +1315,14 @@ class ImageGeneratorPlugin(Star):
         collection = self._video_collections.get(key)
         if not start and collection is not None:
             kind = collection.get("kind", "video")
-        conf = self.audio_conf if kind == "audio" else self.video_conf
-        label = "音频" if kind == "audio" else "视频"
+        conf = (
+            self.audio_conf
+            if kind == "audio"
+            else self.file_conf
+            if kind == "file"
+            else self.video_conf
+        )
+        label = "音频" if kind == "audio" else "文件" if kind == "file" else "视频"
         if not conf.get("enabled", True):
             return [Plain(f"{label}生成功能已关闭。")]
         finish = control == "生成" and not start
@@ -1218,6 +1341,7 @@ class ImageGeneratorPlugin(Star):
                 "images": [],
                 "audios": [],
                 "videos": [],
+                "files": [],
                 "errors": [],
                 "size": 0,
                 "timeout": timeout,
@@ -1228,6 +1352,7 @@ class ImageGeneratorPlugin(Star):
                 "kind": kind,
                 "audio_mode": audio_mode,
                 "audio_type": audio_type,
+                "file_target": normalize_target_format(file_target) if kind == "file" else "auto",
                 "type_choices": [],
                 "parameters": {},
                 "settings_menu": None,
@@ -1260,16 +1385,15 @@ class ImageGeneratorPlugin(Star):
                         Plain(f"材料已提交或取消，请等待结果或重新发送 /生{label}。")
                     ]
                 if start:
+                    start_tip = (
+                        f"请发送文字说明、文档文件或图片材料（当前目标：{FILE_TARGET_LABELS.get(collection['file_target'], '自动判断')}，"
+                        f"模式：{FILE_TOOL_MODE_LABELS.get(self.file_conf.get('tool_mode', 'builtin'), '模型内置工具')}），"
+                        f"录入阶段发送“/设置”可切换工具模式与参数，最后发送“/生成”开始处理，{collection['timeout']}秒超时"
+                        if kind == "file"
+                        else f"请发送材料，录入阶段发送“/设置”可设置详细参数，最后发送“/生成”开始生成{label}，{collection['timeout']}秒超时"
+                    )
                     try:
-                        await event.send(
-                            event.chain_result(
-                                [
-                                    Plain(
-                                        f"请发送材料，录入阶段发送“/设置”可设置详细参数，最后发送“/生成”开始生成{label}，{collection['timeout']}秒超时"
-                                    )
-                                ]
-                            )
-                        )
+                        await event.send(event.chain_result([Plain(start_tip)]))
                     except BaseException:
                         if self._video_collections.get(key) is collection:
                             self._video_collections.pop(key, None)
@@ -1390,11 +1514,23 @@ class ImageGeneratorPlugin(Star):
                         collection["text"].append(text)
                 try:
                     if selecting_type:
-                        images, audios, videos = [], [], []
+                        images, audios, videos, uploaded_files = [], [], [], []
+                    elif kind == "file":
+                        uploaded_files, images = await collect_file_materials(
+                            event,
+                            self.img_mgr,
+                            ignore_id=self._bot_id(event),
+                            max_file_size_mb=int(
+                                self.file_conf.get("max_file_size_mb", 20) or 20
+                            ),
+                            timeout=int(self.file_conf.get("timeout", 120) or 120),
+                        )
+                        audios, videos = [], []
                     else:
                         _, images, audios, videos = await self._video_command_inputs(
                             event, "", "自定义"
                         )
+                        uploaded_files = []
                     if kind == "audio" and (images or videos):
                         raise VideoError(
                             "生音频只接收文字、QQ 语音或音频文件，不支持图片和视频。"
@@ -1403,7 +1539,7 @@ class ImageGeneratorPlugin(Star):
                         len(src)
                         for bucket in (images, audios, videos)
                         for src in bucket
-                    )
+                    ) + sum(len(item.data) for item in uploaded_files)
                     if collection["size"] + added_size > 100 * 1024 * 1024:
                         raise VideoError(
                             "材料总量超过 100MB，本条媒体未录入，请使用较小的文件，或 /取消 后减少材料。"
@@ -1412,6 +1548,7 @@ class ImageGeneratorPlugin(Star):
                         ("images", images),
                         ("audios", audios),
                         ("videos", videos),
+                        ("files", uploaded_files),
                     ):
                         collection[field].extend(sources)
                     collection["size"] += added_size
@@ -1439,7 +1576,18 @@ class ImageGeneratorPlugin(Star):
                     ]
                 try:
                     merged = " ".join(collection["text"])
-                    if kind == "audio":
+                    if kind == "file":
+                        options = parse_file_materials(
+                            collection["text"],
+                            collection.get("file_target", "auto"),
+                        )
+                        options.parameters = dict(collection["parameters"])
+                        self.file_mgr.prepare(
+                            options,
+                            collection.get("files", []),
+                            collection["images"],
+                        )
+                    elif kind == "audio":
                         options = parse_audio_materials(
                             collection["text"], collection["audio_mode"]
                         )
@@ -1517,7 +1665,11 @@ class ImageGeneratorPlugin(Star):
                     return [
                         Plain(
                             friendly_generation_error(
-                                "视频" if kind == "video" else "音频",
+                                "视频"
+                                if kind == "video"
+                                else "文件"
+                                if kind == "file"
+                                else "音频",
                                 exc,
                                 "本次材料仍保留；可发送 /设置 调整参数，补充或修正材料后再发 /生成。发送 /取消 可结束本次录入。",
                             )
@@ -1534,6 +1686,13 @@ class ImageGeneratorPlugin(Star):
         task = asyncio.current_task()
         self._video_generation_tasks.add(task)
         try:
+            if kind == "file":
+                return await self._generate_file(
+                    event,
+                    options,
+                    collection.get("files", []),
+                    collection["images"],
+                )
             if kind == "audio":
                 return await self._generate_audio(event, options, collection["audios"])
             return await self._generate_video(
@@ -1550,6 +1709,154 @@ class ImageGeneratorPlugin(Star):
         finally:
             self._video_busy.discard(key)
             self._video_generation_tasks.discard(task)
+
+    async def _generate_file(
+        self,
+        event,
+        options: FileOptions,
+        files: list[CollectedFile],
+        images: list[bytes],
+        *,
+        tool_call: bool = False,
+    ) -> list[Any]:
+        """Generate or process files via builtin sandbox or local Office/PDF tools."""
+        self._set_completed_media_units(event, 0)
+        self._refresh_model_capabilities()
+        try:
+            tool_mode, effective = self.file_mgr.prepare(options, files, images)
+            direct = bool(effective.get("_direct_local_conversion"))
+            mode_label = (
+                "本地直接转换"
+                if direct
+                else FILE_TOOL_MODE_LABELS.get(tool_mode, tool_mode)
+            )
+            feedback = (
+                f"共收到{len(files)}文件，{len(images)}图片，{options.prompt_segments}段文字，"
+                f"正在使用【{mode_label}】处理中"
+            )
+            if direct:
+                if not tool_call:
+                    await event.send(event.chain_result([Plain(feedback)]))
+                result = await self.file_mgr.generate(options, files, images)
+            else:
+                result = await billed_call(
+                    getattr(self, "billing", None),
+                    event,
+                    "file",
+                    effective,
+                    {
+                        "characters": len(options.prompt),
+                        "images": len(images),
+                        "audios": 0,
+                        "videos": 0,
+                        "files": len(files),
+                    },
+                    lambda: self.file_mgr.generate(options, files, images),
+                    before_submit=(
+                        lambda: event.send(event.chain_result([Plain(feedback)]))
+                    )
+                    if not tool_call
+                    else None,
+                )
+        except BillingError as exc:
+            return [Plain(str(exc))]
+        except (VideoError, aiohttp.ClientError, OSError, ValueError, RuntimeError) as exc:
+            logger.warning("File generation failed: %s", exc)
+            if tool_call:
+                return [Plain(str(exc))]
+            return [
+                Plain(
+                    friendly_generation_error(
+                        "文件",
+                        exc,
+                        "请检查材料、模型配置与 /设置；确认后再发送 /生成。",
+                    )
+                )
+            ]
+        except Exception:  # noqa: BLE001
+            logger.exception("Unexpected file generation failure")
+            return [
+                Plain(
+                    "文件处理发生内部错误，请联系管理员检查日志；勿立即重复提交，以免重复付费。"
+                )
+            ]
+
+        try:
+            await self.data_mgr.record_usage(
+                event.get_sender_id(), event.get_group_id(), "file"
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not record file usage; delivering completed outputs")
+        self._set_completed_media_units(event, max(1, len(result.paths)))
+        return await self._deliver_file_outputs(event, result, tool_call=tool_call)
+
+    async def _deliver_file_outputs(
+        self,
+        event: AstrMessageEvent,
+        result: FileResult,
+        *,
+        tool_call: bool = False,
+    ) -> list[Any]:
+        """Deliver generated files, optional previews, fallback links, and text summary."""
+        attempts = media_attempts(self.file_conf, "file")
+        failed_files: list[str] = []
+        for out_path in result.paths:
+            sent = False
+            for attempt in range(attempts):
+                try:
+                    await event.send(
+                        event.chain_result(
+                            [File(file=str(out_path), name=out_path.name)]
+                        )
+                    )
+                    sent = True
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "File delivery attempt %d/%d failed for %s: %s",
+                        attempt + 1,
+                        attempts,
+                        out_path.name,
+                        exc,
+                    )
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(min(1.0 * (attempt + 1), 3.0))
+            if not sent:
+                failed_files.append(out_path.name)
+
+        for preview in result.preview_paths:
+            try:
+                await event.send(
+                    event.chain_result([Image.fromFileSystem(str(preview))])
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Preview image delivery failed: %s", exc)
+
+        notes: list[str] = []
+        if result.text and not tool_call:
+            notes.append(result.text)
+        if result.fallback_urls:
+            notes.append(
+                "以下文件未能在本地下载，请使用原链接获取：\n"
+                + "\n".join(result.fallback_urls)
+            )
+        if failed_files:
+            notes.append("以下文件发送失败，请联系管理员查看日志：" + "、".join(failed_files))
+        if self.file_conf.get("show_model_info", False) and not tool_call:
+            notes.append(
+                f"工具模式：{FILE_TOOL_MODE_LABELS.get(result.tool_mode, result.tool_mode)} | 模型：{result.model}"
+            )
+
+        if notes:
+            summary = "\n\n".join(part for part in notes if part.strip())
+            if not tool_call:
+                try:
+                    await event.send(event.chain_result([Plain(summary)]))
+                    return []
+                except Exception:  # noqa: BLE001
+                    return [Plain(summary)]
+            return [Plain(summary)]
+        return []
 
     async def _generate_audio(
         self, event, options: AudioOptions, audios: list[str], *, tool_call=False
@@ -1873,27 +2180,27 @@ class ImageGeneratorPlugin(Star):
     async def get_generation_capabilities(
         self, event: AstrMessageEvent, media_type: str = "all"
     ):
-        """查询 AIGen（AI多模态生成器，astrbot_plugin_aigen）插件的 generate_image、generate_video、generate_audio 三个工具的用法、参数与模型能力。
+        """查询 AIGen（AI多模态生成器，astrbot_plugin_aigen）插件的 generate_image、generate_video、generate_audio、generate_file 四个工具的用法、参数与模型能力。
 
         image 对应本插件的 generate_image（生图），video 对应 generate_video（生视频），
-        audio 对应 generate_audio（生音频），all 查询这三个工具。返回各工具适用的媒体路线、
-        已配置模型、可选参数、取值范围及有效默认值。仅供上述三个工具使用，不代表其他插件的
-        同类工具或 AstrBot 全部模型的能力；不创建生成任务、不扣费。不确定参数或模型能力时先查询，
-        再把查询到的参数传给对应的生成工具。未知模型仅返回协议支持范围，不保证模型本身支持。
+        audio 对应 generate_audio（生音频），file 对应 generate_file（生文件/处理文档），all 查询全部四个工具。
+        返回各工具适用的媒体路线、已配置模型、可选参数、取值范围及有效默认值。仅供上述工具使用，
+        不代表其他插件的同类工具或 AstrBot 全部模型的能力；不创建生成任务、不扣费。
 
         Args:
-            media_type(string): image 查询 generate_image；video 查询 generate_video；audio 查询 generate_audio；all 查询 AIGen 的这三个工具，默认 all。
+            media_type(string): image、video、audio、file 或 all，默认 all。
         """
         if error := self._register_user(event):
             yield error
             return
-        if media_type not in {"image", "video", "audio", "all"}:
-            yield "媒体类型必须为 image、video、audio 或 all。"
+        if media_type not in {"image", "video", "audio", "file", "all"}:
+            yield "媒体类型必须为 image、video、audio、file 或 all。"
             return
         configs = {
             "image": self.conf,
             "video": self.video_conf,
             "audio": self.audio_conf,
+            "file": getattr(self, "file_conf", {}),
         }
         self._refresh_model_capabilities()
         try:
@@ -2046,6 +2353,188 @@ class ImageGeneratorPlugin(Star):
             else:
                 yield '{"status":"completed","media_type":"video","delivery":"sent"}'
         finally:
+            self._video_generation_tasks.discard(task)
+
+    @filter.command("生文件", alias={"生成文件", "文件"}, prefix_optional=False)
+    async def file_command(self, event: AstrMessageEvent):
+        """启动交互式文件生成与处理材料录入。用法：/生文件 [需求说明]，随后发文件/文字，最后发 /生成。"""
+        event.stop_event()
+        resolved = self._resolve_file_command(self._event_message_text(event))
+        target, prompt = resolved if resolved else ("auto", "")
+        result = await self._collect_video_request(
+            event, prompt, start=True, kind="file", file_target=target
+        )
+        if result:
+            yield event.chain_result(result)
+
+    @filter.command("Word", alias={"word", "WORD"}, prefix_optional=False)
+    async def word_command(self, event: AstrMessageEvent):
+        """启动 Word 文档生成与处理材料录入。用法：/Word [需求说明]，最后发 /生成。"""
+        event.stop_event()
+        resolved = self._resolve_file_command(self._event_message_text(event))
+        _, prompt = resolved if resolved else ("word", "")
+        result = await self._collect_video_request(
+            event, prompt, start=True, kind="file", file_target="word"
+        )
+        if result:
+            yield event.chain_result(result)
+
+    @filter.command("Excel", alias={"excel", "EXCEL"}, prefix_optional=False)
+    async def excel_command(self, event: AstrMessageEvent):
+        """启动 Excel 表格生成与处理材料录入。用法：/Excel [需求说明]，最后发 /生成。"""
+        event.stop_event()
+        resolved = self._resolve_file_command(self._event_message_text(event))
+        _, prompt = resolved if resolved else ("excel", "")
+        result = await self._collect_video_request(
+            event, prompt, start=True, kind="file", file_target="excel"
+        )
+        if result:
+            yield event.chain_result(result)
+
+    @filter.command("PPT", alias={"ppt", "Ppt"}, prefix_optional=False)
+    async def ppt_command(self, event: AstrMessageEvent):
+        """启动 PPT 演示文稿生成与处理材料录入。用法：/PPT [需求说明]，最后发 /生成。"""
+        event.stop_event()
+        resolved = self._resolve_file_command(self._event_message_text(event))
+        _, prompt = resolved if resolved else ("ppt", "")
+        result = await self._collect_video_request(
+            event, prompt, start=True, kind="file", file_target="ppt"
+        )
+        if result:
+            yield event.chain_result(result)
+
+    @filter.command("PDF", alias={"pdf", "Pdf"}, prefix_optional=False)
+    async def pdf_command(self, event: AstrMessageEvent):
+        """启动 PDF 转换与处理材料录入。用法：/PDF [需求说明]，最后发 /生成。"""
+        event.stop_event()
+        resolved = self._resolve_file_command(self._event_message_text(event))
+        _, prompt = resolved if resolved else ("pdf", "")
+        result = await self._collect_video_request(
+            event, prompt, start=True, kind="file", file_target="pdf"
+        )
+        if result:
+            yield event.chain_result(result)
+
+    @filter.command("PDF状态", alias={"pdf状态", "文件能力"}, prefix_optional=False)
+    async def pdf_status_command(self, event: AstrMessageEvent):
+        """查看生文件当前工具模式、模型与本地 Office/PDF 引擎状态。用法：/PDF状态。"""
+        if error := self._register_user(event):
+            yield event.chain_result([Plain(error)])
+            return
+        event.stop_event()
+        status = await asyncio.to_thread(local_engine_status)
+        mode = str(self.file_conf.get("tool_mode", "builtin") or "builtin")
+        model = str(self.file_conf.get("model", "") or "未配置")
+        yes_no = lambda v: "可用" if v else "不可用"
+        lines = [
+            "📄 生文件能力状态",
+            f"功能开关：{'已开启' if self.file_conf.get('enabled', True) else '已关闭'}",
+            f"当前工具模式：{FILE_TOOL_MODE_LABELS.get(mode, mode)}",
+            f"配置模型：{model}（接口：{self.file_conf.get('interface_mode', 'openai_chat')}）",
+            "--- 本地工具引擎 ---",
+            f"Node 结构化 Word/PPT 渲染器：{yes_no(status['node_renderer'])}",
+            f"Word (python-docx)：{yes_no(status['python_docx'])}",
+            f"Excel (openpyxl)：{yes_no(status['openpyxl'])}（脚本执行：{'开启' if (self.file_conf.get('excel') or {}).get('allow_local_excel_script') else '关闭'}）",
+            f"PPT (python-pptx)：{yes_no(status['python_pptx'])}",
+            f"Office → PDF：{yes_no(status['office_to_pdf'])}（后端：{status['office_to_pdf_backend']}）",
+            f"PDF → Word：{yes_no(status['pdf_to_word'])}（后端：{status['pdf_to_word_backend']}）",
+            f"PDF → Excel：{yes_no(status['pdf_to_excel'])}（后端：{status['pdf_to_excel_backend']}）",
+            f"PDF 预览/转图 (PyMuPDF)：{yes_no(status['pymupdf'])}",
+        ]
+        yield event.chain_result([Plain("\n".join(lines))])
+
+    @filter.llm_tool(name="generate_file")
+    async def generate_file(
+        self,
+        event: AstrMessageEvent,
+        prompt: str,
+        target_format: str = "auto",
+        tool_mode: str = "",
+        word_theme: str = "",
+        enable_preview: bool | None = None,
+        use_message_media: bool = True,
+    ):
+        """生成、编辑、分析或转换办公文件（Word、Excel、PPT、PDF、Markdown、CSV、JSON 等）。
+
+        生成的文件由插件直接发送给用户，处理结果返回 Agent 以便继续对话。
+        工具会自动读取当前消息及引用消息中附带的文档文件和图片，无需填写 URL。
+
+        Args:
+            prompt(string): 文件生成、编辑、分析或转换的具体需求说明。
+            target_format(string): 可选目标格式：auto（自动）、word、excel、ppt、pdf，默认 auto。
+            tool_mode(string): 可选工具模式：builtin（模型内置沙盒工具）或 local（本地 Office/PDF 工具）；留空使用管理员配置。
+            word_theme(string): 可选 Word 排版风格：default、modern、academic、executive。
+            enable_preview(boolean): 可选，生成 PDF/Office 后是否附带首页预览图；省略继承配置。
+            use_message_media(boolean): 是否读取当前及引用消息中的文件和图片，默认 true。
+        """
+        self._set_completed_media_units(event, 0)
+        if error := self._register_user(event):
+            yield error
+            return
+        if not self.file_conf.get("enabled", True) or not self.file_conf.get(
+            "enable_llm_tool", True
+        ):
+            yield "生文件函数工具已关闭。"
+            return
+        if self._terminating:
+            yield "插件正在重载，请稍后再试。"
+            return
+        cooldown_key = self._tool_cooldown_key(event, "file")
+        cooldown = max(0, int(self.file_conf.get("llm_cooldown_seconds", 60)))
+        if (
+            monotonic() - self._llm_last_call.get(cooldown_key, float("-inf"))
+            < cooldown
+        ):
+            yield "生文件工具冷却中，请稍后再试。"
+            return
+        key = self._video_session_key(event)
+        if key in self._video_busy:
+            yield "已有生成任务正在运行，请等待结果。"
+            return
+        claimed_at = monotonic()
+        self._llm_last_call[cooldown_key] = claimed_at
+        self._video_busy.add(key)
+        task = asyncio.current_task()
+        self._video_generation_tasks.add(task)
+        try:
+            try:
+                if use_message_media:
+                    files, images = await collect_file_materials(
+                        event,
+                        self.img_mgr,
+                        ignore_id=self._bot_id(event),
+                        max_file_size_mb=int(
+                            self.file_conf.get("max_file_size_mb", 20) or 20
+                        ),
+                        timeout=int(self.file_conf.get("timeout", 120) or 120),
+                    )
+                else:
+                    files, images = [], []
+                options = parse_file_materials([prompt], target_format, tool_mode)
+                options.parameters = supplied(
+                    {
+                        "tool_mode": tool_mode,
+                        "target_format": target_format if target_format != "auto" else "",
+                        "word_theme": word_theme,
+                        "enable_preview": enable_preview,
+                    }
+                )
+                self._refresh_model_capabilities()
+                self.file_mgr.prepare(options, files, images)
+            except (VideoError, ValueError, TypeError, OSError) as exc:
+                if self._llm_last_call.get(cooldown_key) == claimed_at:
+                    self._llm_last_call.pop(cooldown_key, None)
+                yield str(exc)
+                return
+            result = await self._generate_file(
+                event, options, files, images, tool_call=True
+            )
+            if result:
+                yield "\n".join(part.text for part in result if isinstance(part, Plain))
+            else:
+                yield '{"status":"completed","media_type":"file","delivery":"sent"}'
+        finally:
+            self._video_busy.discard(key)
             self._video_generation_tasks.discard(task)
 
     @filter.command("生视频", alias={"生成视频", "视频"}, prefix_optional=False)

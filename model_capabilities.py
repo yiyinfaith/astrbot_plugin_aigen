@@ -12,6 +12,7 @@ CAPABILITY_FIELDS = {
     "input_images": "输入图片",
     "input_videos": "输入视频",
     "input_audios": "输入音频",
+    "input_files": "输入文件",
     "output_seconds": "输出秒数",
     "output_resolution": "输出分辨率",
     "output_aspect_ratio": "输出比例",
@@ -21,6 +22,7 @@ NUMERIC_FIELDS = {
     "input_images",
     "input_videos",
     "input_audios",
+    "input_files",
     "output_seconds",
 }
 _NUMBER = r"(?:\d+(?:\.\d+)?|\.\d+)"

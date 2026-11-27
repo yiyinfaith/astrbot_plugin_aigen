@@ -33,6 +33,7 @@ REQUEST_NAMES = {
     "images",
     "audios",
     "videos",
+    "files",
     "hour",
     "weekday",
     "media",
@@ -1064,7 +1065,11 @@ async def billed_call(
         if before_submit:
             await before_submit()
         result = await callback()
-        if isinstance(result, bytes) or getattr(result, "path", None):
+        if (
+            isinstance(result, bytes)
+            or getattr(result, "path", None)
+            or getattr(result, "completed", False)
+        ):
             usage.state = "completed"
     except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
         error = exc

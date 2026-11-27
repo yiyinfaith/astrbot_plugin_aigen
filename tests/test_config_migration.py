@@ -18,7 +18,13 @@ class ConfigSchemaTest(unittest.TestCase):
     def test_schema_exposes_only_current_grouped_sections(self):
         self.assertEqual(
             set(self.schema),
-            {"global_settings", "image_settings", "video_settings", "audio_settings"},
+            {
+                "global_settings",
+                "image_settings",
+                "video_settings",
+                "audio_settings",
+                "file_settings",
+            },
         )
         for group in self.defaults.values():
             self.assertIsInstance(group, dict)
