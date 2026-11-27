@@ -110,12 +110,23 @@ def guess_mime_type(name: str, data: bytes = b"", fallback: str = "") -> str:
     return "application/octet-stream"
 
 
+RASTER_IMAGE_MIMES = {
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+}
+
+
 def _is_image_file(seg, name: str) -> bool:
     mime = str(
         getattr(seg, "content_type", "") or getattr(seg, "mime_type", "") or ""
-    ).lower()
-    if mime.startswith("image/"):
+    ).split(";", 1)[0].strip().lower()
+    if mime in RASTER_IMAGE_MIMES:
         return True
+    if mime and mime.startswith("image/"):
+        return False
     return Path(name).suffix.lower() in IMAGE_EXTENSIONS
 
 
@@ -213,7 +224,10 @@ async def _read_source_bytes(
             ) as resp:
                 if resp.status >= 400:
                     raise VideoError(f"下载文件失败（HTTP {resp.status}）。")
-                declared = int(resp.headers.get("Content-Length") or 0)
+                try:
+                    declared = int(resp.headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    declared = 0
                 if declared > max_bytes:
                     raise VideoError(
                         f"文件大小超过上限（{max_bytes // (1024 * 1024)}MB）。"
@@ -274,8 +288,16 @@ async def collect_file_materials(
         recovered = await image_manager._fetch_reply_components(
             event, getattr(message, "message_id", None)
         )
-        if recovered:
-            chain = list(recovered)
+        recovered_files = (
+            [seg for seg in recovered if type(seg).__name__ == "File"]
+            if recovered
+            else []
+        )
+        if len(recovered_files) > len(files_in_chain):
+            # Replace only File segments so existing Reply / Image segments are preserved.
+            chain = [seg for seg in chain if type(seg).__name__ != "File"] + recovered_files
+        elif not files_in_chain:
+            raise VideoError("平台未返回文件数据，请重新发送文件。")
 
     async def visit(segments, visited_reply: bool = False):
         for seg in segments:
@@ -292,14 +314,18 @@ async def collect_file_materials(
                         visited_reply=True,
                     )
             elif seg_type == "File":
-                raw_name = (
+                source = await _resolve_file_url_or_path(seg, event, image_manager)
+                explicit_name = (
                     getattr(seg, "name", "")
                     or getattr(seg, "file_name", "")
                     or Path(urlsplit(_component_source(seg)).path).name
-                    or "attachment.bin"
+                    or (
+                        Path(urlsplit(source).path).name
+                        if source and not source.startswith(("data:", "base64://"))
+                        else ""
+                    )
                 )
-                name = sanitize_upload_name(raw_name)
-                source = await _resolve_file_url_or_path(seg, event, image_manager)
+                name = sanitize_upload_name(explicit_name, fallback="attachment.bin")
                 if not source:
                     raise VideoError(f"平台无法读取文件「{name}」，请重新发送。")
                 raw_bytes, header_mime = await _read_source_bytes(
@@ -315,7 +341,9 @@ async def collect_file_materials(
                     or getattr(seg, "content_type", "")
                     or getattr(seg, "mime_type", ""),
                 )
-                if mime.startswith("image/") or _is_image_file(seg, name):
+                if mime in RASTER_IMAGE_MIMES or (
+                    not mime.startswith("image/svg") and _is_image_file(seg, name)
+                ):
                     collected_images.append(raw_bytes)
                 else:
                     collected_files.append(

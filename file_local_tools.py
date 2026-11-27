@@ -22,7 +22,9 @@ from .office_engine.domain.document.contracts import (
     CreateDocumentRequest,
     ExportDocumentRequest,
     FinalizeDocumentRequest,
+    SUPPORTED_THEMES,
     normalize_raw_block_payloads,
+    normalize_slide_bullets,
 )
 from .office_engine.domain.document.export_pipeline import (
     export_document_via_pipeline,
@@ -31,6 +33,7 @@ from .office_engine.domain.document.render_backends import (
     DocumentRenderBackendConfig,
     NodeDocumentRenderBackend,
     attach_render_backend_config,
+    build_document_render_backends,
 )
 from .office_engine.domain.document.session_store import (
     DocumentSessionStore,
@@ -74,6 +77,77 @@ MAX_READ_CHARS = 30000
 def _sub_cfg(config: dict, key: str) -> dict:
     val = config.get(key)
     return dict(val) if isinstance(val, dict) else {}
+
+
+_THEME_ALIASES = {
+    "default": "business_report",
+    "business_report": "business_report",
+    "business_blue": "business_report",
+    "modern": "project_review",
+    "project_review": "project_review",
+    "editorial": "project_review",
+    "academic": "project_review",
+    "executive": "executive_brief",
+    "executive_brief": "executive_brief",
+    "warm_amber": "executive_brief",
+}
+
+_SAFE_SCRIPT_ENV_KEYS = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMP",
+    "TEMP",
+    "TMPDIR",
+    "VIRTUAL_ENV",
+    "PYTHONHOME",
+)
+
+_ALLOWED_SCRIPT_OUTPUT_EXTS = {
+    ".xlsx",
+    ".xlsm",
+    ".xls",
+    ".csv",
+    ".tsv",
+    ".json",
+    ".txt",
+    ".md",
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".docx",
+    ".pptx",
+}
+
+
+def _normalize_theme_name(raw: str) -> str:
+    key = str(raw or "").strip().lower()
+    if not key:
+        return "business_report"
+    mapped = _THEME_ALIASES.get(key, key)
+    return mapped if mapped in SUPPORTED_THEMES else "business_report"
+
+
+def _unique_output_path(directory: Path, filename: str) -> Path:
+    base = sanitize_upload_name(filename, fallback="output.bin")
+    candidate = _safe_child(directory, base)
+    if not candidate.exists():
+        return candidate
+    stem, dot, ext = base.rpartition(".")
+    counter = 2
+    while True:
+        alt = f"{stem}_{counter}.{ext}" if dot else f"{base}_{counter}"
+        candidate = _safe_child(directory, alt)
+        if not candidate.exists():
+            return candidate
+        counter += 1
 
 
 def _safe_child(base: Path, filename: str) -> Path:
@@ -232,9 +306,11 @@ class FileLocalToolbox:
     ):
         self.task_dir = Path(task_dir)
         self.inputs_dir = self.task_dir / "inputs"
-        self.images_dir = self.task_dir / "images"
         self.outputs_dir = self.task_dir / "outputs"
-        for d in (self.inputs_dir, self.images_dir, self.outputs_dir):
+        # Place task images under outputs/images so DocumentSessionStore
+        # (workspace_dir=outputs_dir) resolves `images/image_1.png` directly.
+        self.images_dir = self.outputs_dir / "images"
+        for d in (self.inputs_dir, self.outputs_dir, self.images_dir):
             d.mkdir(parents=True, exist_ok=True)
 
         self.config = dict(config or {})
@@ -257,67 +333,71 @@ class FileLocalToolbox:
         )
 
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aigen-file")
-        self._node_backend = NodeDocumentRenderBackend()
-        self._render_cfg = DocumentRenderBackendConfig(
-            preferred_backend="node",
-            fallback_enabled=True,
-            node_renderer_entry=str(self._node_backend.entry_path),
-            ppt_preferred_backend="node",
-            ppt_fallback_enabled=True,
-        )
-        self.office_gen = OfficeGenerator(
-            self.outputs_dir,
-            executor=self._executor,
-            render_backend_config=self._render_cfg,
-            default_document_style={"font_name": self.default_font},
-        )
-        self.pdf_converter = PDFConverter(self.outputs_dir, executor=self._executor)
-        self.preview_gen = PreviewGenerator()
+        try:
+            self._node_backend = NodeDocumentRenderBackend()
+            self._render_cfg = DocumentRenderBackendConfig(
+                preferred_backend="node",
+                fallback_enabled=True,
+                node_renderer_entry=str(self._node_backend.entry_path),
+                ppt_preferred_backend="node",
+                ppt_fallback_enabled=True,
+            )
+            self.office_gen = OfficeGenerator(
+                self.outputs_dir,
+                executor=self._executor,
+                render_backend_config=self._render_cfg,
+                default_document_style={"font_name": self.default_font},
+            )
+            self.pdf_converter = PDFConverter(self.outputs_dir, executor=self._executor)
+            self.preview_gen = PreviewGenerator()
 
-        self.doc_store = DocumentSessionStore(
-            workspace_dir=self.outputs_dir,
-            max_documents=16,
-        )
-        attach_render_backend_config(self.doc_store, self._render_cfg)
-        attach_document_style_defaults(
-            self.doc_store,
-            {"font_name": self.default_font},
-        )
-        self.wb_store = WorkbookSessionStore(
-            workspace_dir=self.outputs_dir,
-            max_workbooks=16,
-        )
+            self.doc_store = DocumentSessionStore(
+                workspace_dir=self.outputs_dir,
+                max_documents=16,
+            )
+            attach_render_backend_config(self.doc_store, self._render_cfg)
+            attach_document_style_defaults(
+                self.doc_store,
+                {"font_name": self.default_font},
+            )
+            self.wb_store = WorkbookSessionStore(
+                workspace_dir=self.outputs_dir,
+                max_workbooks=16,
+            )
 
-        self.input_paths: list[Path] = []
-        self.image_paths: list[Path] = []
-        self.exported_paths: list[Path] = []
+            self.input_paths: list[Path] = []
+            self.image_paths: list[Path] = []
+            self.exported_paths: list[Path] = []
 
-        # Materialize uploaded inputs & images into isolated task workspace.
-        used_names: set[str] = set()
-        for idx, item in enumerate(files, 1):
-            base_name = sanitize_upload_name(item.name, fallback=f"input_{idx}.bin")
-            final_name = base_name
-            counter = 2
-            while final_name in used_names:
-                stem, dot, ext = base_name.rpartition(".")
-                final_name = f"{stem}_{counter}.{ext}" if dot else f"{base_name}_{counter}"
-                counter += 1
-            used_names.add(final_name)
-            path = self.inputs_dir / final_name
-            path.write_bytes(item.data)
-            self.input_paths.append(path)
+            # Materialize uploaded inputs & images into isolated task workspace.
+            used_names: set[str] = set()
+            for idx, item in enumerate(files, 1):
+                base_name = sanitize_upload_name(item.name, fallback=f"input_{idx}.bin")
+                final_name = base_name
+                counter = 2
+                while final_name in used_names:
+                    stem, dot, ext = base_name.rpartition(".")
+                    final_name = f"{stem}_{counter}.{ext}" if dot else f"{base_name}_{counter}"
+                    counter += 1
+                used_names.add(final_name)
+                path = self.inputs_dir / final_name
+                path.write_bytes(item.data)
+                self.input_paths.append(path)
 
-        for idx, raw_img in enumerate(images, 1):
-            ext = ".png"
-            if raw_img.startswith(b"\xff\xd8\xff"):
-                ext = ".jpg"
-            elif raw_img.startswith(b"RIFF") and raw_img[8:12] == b"WEBP":
-                ext = ".webp"
-            elif raw_img.startswith((b"GIF87a", b"GIF89a")):
-                ext = ".gif"
-            path = self.images_dir / f"image_{idx}{ext}"
-            path.write_bytes(raw_img)
-            self.image_paths.append(path)
+            for idx, raw_img in enumerate(images, 1):
+                ext = ".png"
+                if raw_img.startswith(b"\xff\xd8\xff"):
+                    ext = ".jpg"
+                elif raw_img.startswith(b"RIFF") and raw_img[8:12] == b"WEBP":
+                    ext = ".webp"
+                elif raw_img.startswith((b"GIF87a", b"GIF89a")):
+                    ext = ".gif"
+                path = self.images_dir / f"image_{idx}{ext}"
+                path.write_bytes(raw_img)
+                self.image_paths.append(path)
+        except BaseException:
+            self._executor.shutdown(wait=False)
+            raise
 
     def close(self) -> None:
         self._executor.shutdown(wait=False)
@@ -365,8 +445,8 @@ class FileLocalToolbox:
             names = "、".join(p.name for p in self.input_paths)
             lines.append(f"本次任务已上传输入文件：{names}。")
         if self.image_paths:
-            names = "、".join(p.name for p in self.image_paths)
-            lines.append(f"本次任务已上传参考图片：{names}（位于任务图片目录，可供 Word/PPT 插图使用）。")
+            names = "、".join(f"images/{p.name}" for p in self.image_paths)
+            lines.append(f"本次任务已上传参考图片：{names}（插图时请直接使用 `images/<文件名>` 相对路径）。")
         return "\n".join(lines)
 
     def tool_schemas(self) -> list[dict[str, Any]]:
@@ -396,8 +476,9 @@ class FileLocalToolbox:
                 "name": "create_office_file",
                 "description": (
                     "一步创建简单文件（支持 word/docx、excel/xlsx、ppt/pptx、txt、md、csv、json、html）。"
-                    "Word 支持 {title, paragraphs, table, blocks}；Excel 支持 {sheets: [{name, data}]}；"
-                    "PPT 支持 {slides: [{title, content}]}；文本类直接传 content 字符串。"
+                    "content 传 JSON 字符串或纯文本：Word 支持 {\"title\", \"paragraphs\", \"table\", \"blocks\"}；"
+                    "Excel 支持 {\"sheets\": [{\"name\", \"data\"}]}；"
+                    "PPT 支持 {\"slides\": [{\"title\", \"content\"}]}；文本类直接传正文字符串。"
                 ),
                 "parameters": {
                     "type": "object",
@@ -408,7 +489,8 @@ class FileLocalToolbox:
                             "description": "文件类型：word、excel、ppt、txt、md、csv、json、html",
                         },
                         "content": {
-                            "description": "结构化 JSON 对象或纯文本内容",
+                            "type": "string",
+                            "description": "结构化 JSON 字符串或纯文本内容",
                         },
                     },
                     "required": ["filename", "file_type", "content"],
@@ -436,10 +518,10 @@ class FileLocalToolbox:
                                     "enum": allowed_doc_formats,
                                     "description": "文档格式：word 或 ppt",
                                 },
-                                "author": {"type": "string", "description": "可选作者名"},
-                                "theme": {
+                                "theme_name": {
                                     "type": "string",
-                                    "description": "可选主题名（如 business_blue, editorial, warm_amber）",
+                                    "enum": sorted(SUPPORTED_THEMES),
+                                    "description": "可选主题名：business_report、project_review、executive_brief",
                                 },
                             },
                             "required": ["title", "format"],
@@ -525,20 +607,21 @@ class FileLocalToolbox:
                     },
                     {
                         "name": "write_rows",
-                        "description": "向结构化 Excel 工作簿指定工作表写入表头或数据行（支持公式字符串如 '=SUM(B2:B10)'）。",
+                        "description": "向结构化 Excel 工作簿指定工作表写入纯数据行（文本、数字或布尔值；不支持 = 公式，复杂公式请用 execute_excel_script）。",
                         "parameters": {
                             "type": "object",
                             "properties": {
                                 "workbook_id": {"type": "string"},
-                                "sheet_name": {"type": "string"},
+                                "sheet_name": {"type": "string", "description": "目标工作表名"},
                                 "rows": {
                                     "type": "array",
-                                    "items": {"type": "array"},
+                                    "items": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
                                     "description": "二维行数据数组",
                                 },
                                 "start_row": {"type": "integer", "description": "起始行号（1-based，可选）"},
-                                "start_col": {"type": "integer", "description": "起始列号（1-based，可选）"},
-                                "is_header": {"type": "boolean", "description": "首行是否为表头"},
                             },
                             "required": ["workbook_id", "sheet_name", "rows"],
                         },
@@ -580,7 +663,14 @@ class FileLocalToolbox:
                 }
             )
 
-        # PDF tools are always enabled (per user preference).
+        # PDF tools are always enabled (format targets follow admin switches).
+        pdf_targets = ["png"]
+        if self.word_enabled:
+            pdf_targets.insert(0, "word")
+        if self.excel_enabled:
+            pdf_targets.insert(len(pdf_targets) - 1, "excel")
+        if self.ppt_enabled:
+            pdf_targets.insert(len(pdf_targets) - 1, "ppt")
         tools.extend(
             [
                 {
@@ -596,15 +686,15 @@ class FileLocalToolbox:
                 },
                 {
                     "name": "convert_from_pdf",
-                    "description": "将本次任务中的 PDF 文件转换为 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或首页图片(.png)。",
+                    "description": f"将本次任务中的 PDF 文件转换为 {'/'.join(pdf_targets)}。",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "filename": {"type": "string", "description": "源 PDF 文件名"},
                             "target_format": {
                                 "type": "string",
-                                "enum": ["word", "excel", "ppt", "png"],
-                                "description": "目标格式：word、excel、ppt 或 png",
+                                "enum": pdf_targets,
+                                "description": f"目标格式：{'、'.join(pdf_targets)}",
                             },
                         },
                         "required": ["filename", "target_format"],
@@ -697,6 +787,23 @@ class FileLocalToolbox:
                 parts.append(f"\n[表格 {idx}]")
                 for row in tbl.rows:
                     parts.append(" | ".join(c.text.strip().replace("\n", " ") for c in row.cells))
+            if self.word_cfg.get("enable_docx_image_review", False):
+                import zipfile
+
+                try:
+                    with zipfile.ZipFile(path, "r") as zf:
+                        media = [
+                            (info.filename.rsplit("/", 1)[-1], info.file_size)
+                            for info in zf.infolist()
+                            if info.filename.startswith("word/media/") and not info.is_dir()
+                        ]
+                    if media:
+                        parts.append(
+                            "\n[内嵌图片核查] "
+                            + "、".join(f"{name} ({size}B)" for name, size in media[:20])
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
             text = "\n".join(parts)
             return text[:max_chars] + ("\n...[已截断]" if len(text) > max_chars else "")
         if suffix in {".xlsx", ".xlsm"}:
@@ -774,7 +881,20 @@ class FileLocalToolbox:
             if not filename.lower().endswith(".docx"):
                 filename = f"{filename or 'document'}.docx"
             out_path = _safe_child(self.outputs_dir, filename)
-            payload = content if isinstance(content, dict) else {"text": str(content)}
+            if isinstance(content, dict):
+                payload = content
+            elif isinstance(content, str):
+                try:
+                    parsed = json.loads(content)
+                    payload = (
+                        parsed
+                        if isinstance(parsed, dict)
+                        else self.office_gen._parse_word_content(content)
+                    )
+                except json.JSONDecodeError:
+                    payload = self.office_gen._parse_word_content(content)
+            else:
+                payload = {"paragraphs": [str(content)]}
             if self._node_backend.is_available():
                 try:
                     await self.office_gen._generate_word(out_path, payload)
@@ -794,7 +914,16 @@ class FileLocalToolbox:
             out_path = _safe_child(self.outputs_dir, filename)
             if isinstance(content, str):
                 try:
-                    payload = json.loads(content)
+                    parsed = json.loads(content)
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                    elif isinstance(parsed, list):
+                        if parsed and all(isinstance(x, dict) and "data" in x for x in parsed):
+                            payload = {"sheets": parsed}
+                        else:
+                            payload = {"sheets": [{"name": "Sheet1", "data": parsed}]}
+                    else:
+                        payload = self.office_gen._parse_excel_content(content)
                 except json.JSONDecodeError:
                     payload = self.office_gen._parse_excel_content(content)
             elif isinstance(content, dict):
@@ -813,7 +942,13 @@ class FileLocalToolbox:
             out_path = _safe_child(self.outputs_dir, filename)
             if isinstance(content, str):
                 try:
-                    payload = json.loads(content)
+                    parsed = json.loads(content)
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                    elif isinstance(parsed, list) and parsed and all(isinstance(x, dict) for x in parsed):
+                        payload = {"slides": parsed}
+                    else:
+                        payload = self.office_gen._parse_ppt_content(content)
                 except json.JSONDecodeError:
                     payload = self.office_gen._parse_ppt_content(content)
             elif isinstance(content, dict):
@@ -853,23 +988,33 @@ class FileLocalToolbox:
             return {"ok": False, "error": "Word 功能已在配置中关闭。"}
         if fmt == "ppt" and not self.ppt_enabled:
             return {"ok": False, "error": "PPT 功能已在配置中关闭。"}
-        payload = {
+        raw_theme = str(
+            args.get("theme_name")
+            or args.get("theme")
+            or self.config.get("word_theme")
+            or ""
+        )
+        payload: dict[str, Any] = {
             "title": str(args.get("title") or "未命名文档"),
             "format": fmt,
+            "theme_name": _normalize_theme_name(raw_theme),
         }
-        if args.get("author"):
-            payload["author"] = str(args["author"])
-        if args.get("theme"):
-            payload["theme"] = str(args["theme"])
         req = CreateDocumentRequest.model_validate(payload)
         doc = self.doc_store.create_document(req)
-        return {"ok": True, "document_id": doc.document_id, "format": doc.format}
+        return {
+            "ok": True,
+            "document_id": doc.document_id,
+            "format": doc.format,
+            "theme_name": doc.metadata.theme_name,
+        }
 
     async def _tool_add_blocks(
         self, args: dict[str, Any], *, is_slides: bool = False
     ) -> dict[str, Any]:
         doc_id = str(args.get("document_id") or "").strip()
         raw_blocks = args.get("slides" if is_slides else "blocks") or []
+        if is_slides and isinstance(raw_blocks, list):
+            raw_blocks = normalize_slide_bullets(raw_blocks)
         normalized = normalize_raw_block_payloads(raw_blocks)
         req = AddBlocksRequest.model_validate(
             {"document_id": doc_id, "blocks": normalized}
@@ -886,22 +1031,29 @@ class FileLocalToolbox:
 
     async def _tool_export_document(self, args: dict[str, Any]) -> dict[str, Any]:
         doc_id = str(args.get("document_id") or "").strip()
-        out_name = str(args.get("output_filename") or "").strip()
-        doc = self.doc_store.get_document(doc_id)
+        out_name = str(args.get("output_filename") or args.get("output_name") or "").strip()
+        doc = self.doc_store.require_document(doc_id)
+        ext = ".pptx" if doc.format == "ppt" else ".docx"
         if not out_name:
-            ext = ".pptx" if doc.format == "ppt" else ".docx"
             out_name = sanitize_upload_name(doc.metadata.title or doc_id, fallback=doc_id)
-            if not out_name.lower().endswith(ext):
-                out_name += ext
+        if not out_name.lower().endswith(ext):
+            out_name += ext
         out_path = _safe_child(self.outputs_dir, out_name)
 
         if self._node_backend.is_available():
             try:
                 req = ExportDocumentRequest.model_validate(
-                    {"document_id": doc_id, "output_filename": out_path.name}
+                    {"document_id": doc_id, "output_name": out_path.name}
                 )
-                exported = await export_document_via_pipeline(self.doc_store, req)
-                final_path = Path(exported.output_path)
+                _, exported_path = await export_document_via_pipeline(
+                    store=self.doc_store,
+                    render_backends=build_document_render_backends(
+                        doc.format, self._render_cfg
+                    ),
+                    request=req,
+                    source="aigen_file_local_tools",
+                )
+                final_path = Path(exported_path)
                 self._register_output(final_path)
                 return {
                     "ok": True,
@@ -926,52 +1078,54 @@ class FileLocalToolbox:
     async def _tool_create_workbook(self, args: dict[str, Any]) -> dict[str, Any]:
         if not self.excel_enabled:
             return {"ok": False, "error": "Excel 功能已在配置中关闭。"}
-        req = CreateWorkbookRequest.model_validate(
-            {
-                "title": str(args.get("title") or "未命名工作簿"),
-                "sheets": args.get("sheets") or ["Sheet1"],
-            }
-        )
+        title = str(args.get("title") or "未命名工作簿")
+        payload: dict[str, Any] = {"title": title}
+        if args.get("filename"):
+            payload["filename"] = sanitize_upload_name(str(args["filename"]), fallback="workbook.xlsx")
+        req = CreateWorkbookRequest.model_validate(payload)
         wb = self.wb_store.create_workbook(req)
+        raw_sheets = args.get("sheets")
+        if isinstance(raw_sheets, list):
+            for sheet_name in raw_sheets:
+                cleaned = str(sheet_name or "").strip()
+                if cleaned:
+                    wb.get_or_create_sheet(cleaned[:31])
         return {
             "ok": True,
             "workbook_id": wb.workbook_id,
-            "sheets": [s.name for s in wb.sheets],
+            "sheets": [s.name for s in wb.worksheets],
         }
 
     async def _tool_write_rows(self, args: dict[str, Any]) -> dict[str, Any]:
         if not self.excel_enabled:
             return {"ok": False, "error": "Excel 功能已在配置中关闭。"}
+        sheet = str(args.get("sheet") or args.get("sheet_name") or "Sheet1").strip() or "Sheet1"
         payload: dict[str, Any] = {
             "workbook_id": str(args.get("workbook_id") or "").strip(),
-            "sheet_name": str(args.get("sheet_name") or "Sheet1"),
+            "sheet": sheet,
             "rows": args.get("rows") or [],
         }
         if args.get("start_row") is not None:
             payload["start_row"] = int(args["start_row"])
-        if args.get("start_col") is not None:
-            payload["start_col"] = int(args["start_col"])
-        if args.get("is_header") is not None:
-            payload["is_header"] = bool(args["is_header"])
         req = WriteRowsRequest.model_validate(payload)
         wb = self.wb_store.write_rows(req)
-        return {"ok": True, "workbook_id": wb.workbook_id, "sheet_name": req.sheet_name}
+        return {"ok": True, "workbook_id": wb.workbook_id, "sheet_name": req.sheet}
 
     async def _tool_export_workbook(self, args: dict[str, Any]) -> dict[str, Any]:
         if not self.excel_enabled:
             return {"ok": False, "error": "Excel 功能已在配置中关闭。"}
         wb_id = str(args.get("workbook_id") or "").strip()
-        out_name = str(args.get("output_filename") or "").strip()
+        out_name = str(args.get("output_filename") or args.get("output_name") or "").strip()
         if out_name and not out_name.lower().endswith(".xlsx"):
             out_name += ".xlsx"
         req = ExportWorkbookRequest.model_validate(
             {
                 "workbook_id": wb_id,
-                **({"output_filename": sanitize_upload_name(out_name)} if out_name else {}),
+                **({"output_name": sanitize_upload_name(out_name)} if out_name else {}),
             }
         )
-        exported = await asyncio.to_thread(self.wb_store.export_workbook, req)
-        final_path = Path(exported.output_path)
+        _, exported_path = await asyncio.to_thread(self.wb_store.export_workbook, req)
+        final_path = Path(exported_path)
         self._register_output(final_path)
         return {"ok": True, "filename": final_path.name, "size": final_path.stat().st_size}
 
@@ -983,10 +1137,18 @@ class FileLocalToolbox:
             return {"ok": False, "error": "脚本代码不能为空。"}
         script_path = self.task_dir / "_excel_task.py"
         script_path.write_text(code, encoding="utf-8")
-        env = dict(os.environ)
+        env = {k: v for k, v in os.environ.items() if k in _SAFE_SCRIPT_ENV_KEYS}
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONNOUSERSITE"] = "1"
         env["INPUT_DIR"] = str(self.inputs_dir)
         env["OUTPUT_DIR"] = str(self.outputs_dir)
-        before = {p.resolve() for p in self.outputs_dir.glob("*") if p.is_file()}
+        outputs_resolved = self.outputs_dir.resolve()
+        before = {
+            p.resolve()
+            for p in self.outputs_dir.glob("*")
+            if not p.is_symlink() and p.is_file()
+        }
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
@@ -1002,6 +1164,10 @@ class FileLocalToolbox:
                 proc.kill()
                 await proc.wait()
                 return {"ok": False, "error": "Excel 脚本执行超时（60秒）。"}
+            except asyncio.CancelledError:
+                proc.kill()
+                await proc.wait()
+                raise
         finally:
             script_path.unlink(missing_ok=True)
 
@@ -1012,7 +1178,14 @@ class FileLocalToolbox:
 
         created: list[str] = []
         for p in sorted(self.outputs_dir.glob("*")):
-            if p.is_file() and (p.resolve() not in before or p.name == args.get("output_filename")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            resolved = p.resolve()
+            if resolved != outputs_resolved and outputs_resolved not in resolved.parents:
+                continue
+            if p.suffix.lower() not in _ALLOWED_SCRIPT_OUTPUT_EXTS:
+                continue
+            if resolved not in before or p.name == args.get("output_filename"):
                 self._register_output(p)
                 created.append(p.name)
         return {"ok": True, "stdout": stdout, "created_files": created}
@@ -1029,6 +1202,12 @@ class FileLocalToolbox:
     async def _tool_convert_from_pdf(self, args: dict[str, Any]) -> dict[str, Any]:
         src = self._find_task_file(str(args.get("filename") or ""))
         target = str(args.get("target_format") or "word").strip().lower()
+        if target == "word" and not self.word_enabled:
+            return {"ok": False, "error": "Word 功能已在配置中关闭。"}
+        if target == "excel" and not self.excel_enabled:
+            return {"ok": False, "error": "Excel 功能已在配置中关闭。"}
+        if target == "ppt" and not self.ppt_enabled:
+            return {"ok": False, "error": "PPT 功能已在配置中关闭。"}
         out_path = await self._convert_pdf_single(src, target)
         if not out_path or not out_path.is_file():
             return {"ok": False, "error": f"PDF 转 {target} 失败，请确认依赖库已安装。"}
@@ -1043,7 +1222,7 @@ class FileLocalToolbox:
             res = await self.pdf_converter.pdf_to_excel(src)
             return Path(res) if res else None
         if target == "png":
-            out = self.outputs_dir / f"{src.stem}_page1.png"
+            out = _unique_output_path(self.outputs_dir, f"{src.stem}_page1.png")
             res = await asyncio.to_thread(self.preview_gen.generate_preview, src, out)
             return Path(res) if res else None
         if target == "ppt":
@@ -1078,7 +1257,7 @@ class FileLocalToolbox:
                     tmp_png.unlink(missing_ok=True)
         finally:
             doc.close()
-        out = self.outputs_dir / f"{pdf_path.stem}.pptx"
+        out = _unique_output_path(self.outputs_dir, f"{pdf_path.stem}.pptx")
         prs.save(str(out))
         return out
 
@@ -1114,7 +1293,8 @@ class FileLocalToolbox:
         previews: list[Path] = []
         for path in output_paths[:3]:
             suffix = path.suffix.lower()
-            out_png = path.with_name(f"{path.stem}_preview.png")
+            ext_tag = suffix.lstrip(".") or "file"
+            out_png = _unique_output_path(path.parent, f"{path.stem}_{ext_tag}_preview.png")
             preview = await asyncio.to_thread(self.preview_gen.generate_preview, path, out_png)
             if preview and preview.is_file():
                 previews.append(preview)

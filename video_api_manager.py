@@ -12,7 +12,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 from astrbot.api import logger
@@ -22,7 +22,13 @@ from .api_manager import ApiManager
 from .billing import track
 from .config_manager import media_attempts
 from .generation_capabilities import prune_template_parameters, validate_options
-from .utils import concise_error_detail, read_api_response
+from .utils import (
+    MAX_IMAGE_BYTES,
+    UnsafeUrlError,
+    concise_error_detail,
+    ensure_safe_artifact_url,
+    read_api_response,
+)
 from .video_router import (
     InvalidMediaError,
     VideoError,
@@ -249,14 +255,21 @@ def image_source(value: bytes | str) -> str:
     if source.startswith(("http://", "https://", "data:image/")):
         return source
     if source.startswith("base64://"):
+        b64_part = source[9:]
+        if len(b64_part) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+            raise VideoError("参考图片超过 100MB 上限。")
         try:
-            raw = base64.b64decode(source[9:], validate=True)
+            raw = base64.b64decode(b64_part, validate=True)
         except ValueError as exc:
             raise VideoError("参考图片 Base64 无效。") from exc
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise VideoError("参考图片超过 100MB 上限。")
         return image_data_url(raw)
     path = local_media_path(source)
     try:
         if path.is_file():
+            if path.stat().st_size > MAX_IMAGE_BYTES:
+                raise VideoError("参考图片超过 100MB 上限。")
             return image_data_url(path.read_bytes())
     except OSError as exc:
         raise VideoError("无法读取 QQ 参考图片；未提交生成任务。") from exc
@@ -427,13 +440,14 @@ class VideoApiManager(ApiManager):
                 media_sources(source, kind)
         options = options or VideoOptions(duration=duration)
         overrides = options.overrides()
-        p = video_params(
-            "",
-            {**self.config, **overrides, "_allow_fractional_duration": True},
-            overrides.get("duration", 0),
-        )
+        raw_dur = overrides.get("duration") or self.config.get("duration") or 5
+        try:
+            parsed_dur = float(raw_dur)
+            req_duration = int(parsed_dur) if parsed_dur.is_integer() else parsed_dur
+        except (TypeError, ValueError):
+            req_duration = 5
         route, effective = select_route(
-            self.config, images, audios, videos, p["duration"], overrides, prompt
+            self.config, images, audios, videos, req_duration, overrides, prompt
         )
         if (
             route not in {"motion_transfer", "audio_sync"}
@@ -588,7 +602,10 @@ class VideoApiManager(ApiManager):
                     )
                 sizes = set()
                 for resolution in supported_resolutions or RESOLUTIONS[group]:
-                    width = int(resolution[:-1])
+                    match = re.fullmatch(r"(\d{3,4})p", str(resolution).strip().lower())
+                    if not match:
+                        continue
+                    width = int(match.group(1))
                     height = (
                         864
                         if width == 480
@@ -1004,7 +1021,9 @@ class VideoApiManager(ApiManager):
                 str(json_path(data, paths[name]) or "")
                 for name in ("id", "status", "url", "error")
             )
-        node = (
+        if not isinstance(data, dict):
+            raise VideoError("视频接口没有返回有效任务对象。")
+        raw_node = (
             data.get("task", data)
             if mode == "minimax"
             else data.get("output", data)
@@ -1013,10 +1032,9 @@ class VideoApiManager(ApiManager):
             if mode == "autodl_native"
             else data
         )
-        if not isinstance(node, dict):
-            raise VideoError("视频接口没有返回有效任务对象。")
+        node = raw_node if isinstance(raw_node, dict) else data
         if node.get("modality") == "audio":
-            raise VideoError(
+            raise InvalidMediaError(
                 "视频接口返回了音频产物，无法作为视频发送；请检查模型配置。"
             )
         task_id = node.get("id") or node.get("task_id") or ""
@@ -1066,6 +1084,7 @@ class VideoApiManager(ApiManager):
             url,
             json=body,
             headers=request_headers,
+            allow_redirects=False if "x-goog-api-key" in request_headers else True,
             timeout=timeout,
             proxy=self._get_request_proxy(
                 url,
@@ -1118,13 +1137,19 @@ class VideoApiManager(ApiManager):
                     resp.status,
                 )
             try:
-                if "text/event-stream" in resp.headers.get("Content-Type", ""):
-                    messages = [
-                        json.loads(line[5:].strip())
-                        for line in text.splitlines()
-                        if line.startswith("data:")
-                        and line[5:].strip() not in {"", "[DONE]"}
-                    ]
+                if "text/event-stream" in resp.headers.get("Content-Type", "").lower():
+                    messages = []
+                    for line in text.splitlines():
+                        stripped = line.strip()
+                        if not stripped.startswith("data:"):
+                            continue
+                        payload = stripped[5:].strip()
+                        if not payload or payload == "[DONE]":
+                            continue
+                        try:
+                            messages.append(json.loads(payload))
+                        except json.JSONDecodeError:
+                            continue
                     # A heartbeat may follow the useful task object.
                     data = next(
                         (
@@ -1272,6 +1297,11 @@ class VideoApiManager(ApiManager):
                 if not url:
                     raise VideoError(f"任务 {task_id} 已完成，但接口未返回视频地址。")
                 break
+            if not task_id:
+                raise VideoError(
+                    "接口未返回可查询的任务 ID："
+                    + (concise_error_detail(error) or "请核对上游任务记录，勿重复提交。")
+                )
             if time.monotonic() >= deadline:
                 record_note = (
                     "任务记录已保留"
@@ -1294,6 +1324,8 @@ class VideoApiManager(ApiManager):
                 error = error.replace(key, "[redacted]")
                 url_expires_at = _url_expiry(data, url) or url_expires_at
                 transient_errors = 0
+            except InvalidMediaError:
+                raise
             except (aiohttp.ClientError, asyncio.TimeoutError, VideoError) as exc:
                 if (
                     isinstance(exc, VideoHttpError)
@@ -1335,48 +1367,78 @@ class VideoApiManager(ApiManager):
 
     async def download_video(self, url: str, key: str, base: str) -> Path:
         parsed = urlsplit(url)
-        if parsed.scheme not in {"http", "https"}:
-            raise VideoError("视频结果必须是 HTTP(S) 下载地址。")
-        session = await self._get_session()
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.username
+            or parsed.password
+        ):
+            raise VideoError("视频结果必须是有效的 HTTP(S) 下载地址。")
         path = self.data_dir / (uuid.uuid4().hex + ".mp4")
-        timeout = int(self.config.get("result_video_download_timeout", 300)) or int(
-            self.config.get("timeout", 120)
+        timeout = max(
+            1,
+            int(
+                self.config.get("result_video_download_timeout")
+                or self.config.get("timeout")
+                or 300
+            ),
         )
         attempts = media_attempts(self.config, "video")
-        max_size = max(1, int(self.config.get("max_video_size_mb", 100))) * 1024 * 1024
+        max_size = max(1, int(self.config.get("max_video_size_mb") or 100)) * 1024 * 1024
         # Public artifact URLs never receive the API key, even on the same host.
         # Authorization is reserved for the OpenAI ownership-checked /content URL.
         b = urlsplit(base)
+        base_host = (b.hostname or "").lower()
         protected = (parsed.scheme, parsed.netloc) == (
             b.scheme,
             b.netloc,
         ) and re.search(r"/v1/videos/[^/]+/content$", parsed.path)
         headers = {"Authorization": "Bearer " + key} if protected else {}
+        session = await self._get_session()
+        use_proxy = (
+            self.config.get("proxy_url")
+            if self.config.get("use_proxy")
+            else None
+        )
+
         for attempt in range(attempts):
             try:
-                async with session.get(
-                    url,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=timeout),
-                    proxy=self._get_request_proxy(
-                        url,
-                        self.config.get("proxy_url")
-                        if self.config.get("use_proxy")
-                        else None,
-                    ),
-                ) as resp:
-                    resp.raise_for_status()
-                    if resp.content_length and resp.content_length > max_size:
-                        raise VideoError(
-                            "视频超过下载大小上限，请在配置中调整最大视频大小。"
-                        )
-                    total = 0
-                    with path.open("wb") as output:
-                        async for chunk in resp.content.iter_chunked(64 * 1024):
-                            total += len(chunk)
-                            if total > max_size:
-                                raise VideoError("视频超过下载大小上限。")
-                            output.write(chunk)
+                current = url
+                ensure_safe_artifact_url(current, base_host)
+                downloaded = False
+                for _hop in range(6):
+                    cur_headers = headers if current == url else {}
+                    cur_proxy = self._get_request_proxy(current, use_proxy)
+                    async with session.get(
+                        current,
+                        headers=cur_headers,
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                        proxy=cur_proxy,
+                        allow_redirects=False,
+                    ) as resp:
+                        if resp.status in {301, 302, 303, 307, 308}:
+                            loc = resp.headers.get("Location")
+                            if not loc:
+                                raise aiohttp.ClientError("重定向缺少 Location")
+                            current = urljoin(current, loc)
+                            ensure_safe_artifact_url(current, base_host)
+                            continue
+                        resp.raise_for_status()
+                        if resp.content_length and resp.content_length > max_size:
+                            raise VideoError(
+                                "视频超过下载大小上限，请在配置中调整最大视频大小。"
+                            )
+                        total = 0
+                        with path.open("wb") as output:
+                            async for chunk in resp.content.iter_chunked(64 * 1024):
+                                total += len(chunk)
+                                if total > max_size:
+                                    raise VideoError("视频超过下载大小上限。")
+                                output.write(chunk)
+                        downloaded = True
+                        break
+                if not downloaded:
+                    raise aiohttp.ClientError("视频下载重定向次数过多")
                 with path.open("rb") as check:
                     head = check.read(64)
                 if total < 12 or head[4:8] != b"ftyp":
@@ -1385,14 +1447,15 @@ class VideoApiManager(ApiManager):
                         "接口返回的结果不是有效 MP4 视频，本次生成失败。"
                     )
                 return path
-            except InvalidMediaError:
+            except (InvalidMediaError, UnsafeUrlError, VideoError) as exc:
                 path.unlink(missing_ok=True)
+                if isinstance(exc, UnsafeUrlError):
+                    track(state="failed")
+                    raise InvalidMediaError(str(exc)) from exc
                 raise
-            except (aiohttp.ClientError, asyncio.TimeoutError, VideoError) as exc:
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 path.unlink(missing_ok=True)
                 if attempt + 1 >= attempts:
-                    if isinstance(exc, VideoError):
-                        raise
                     raise VideoError(
                         "视频已生成，但下载失败；任务记录已保留，可从上游取回视频。"
                     ) from exc

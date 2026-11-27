@@ -93,7 +93,7 @@ class FinanceWebUI:
                     if (lines := part.splitlines())
                 ],
             }
-        except BillingError as exc:
+        except (BillingError, ArithmeticError) as exc:
             return {
                 "valid": False,
                 "expression": str(rule.get("expression", "")),
@@ -246,10 +246,20 @@ class FinanceWebUI:
                             and isinstance(original, dict)
                             and original.get("model") == model
                         ):
-                            existing = self.preview(original)
-                            if existing.get("expression") == source and existing.get(
-                                "supported_ranges", {}
-                            ) == payload.get("supported_ranges", {}):
+                            existing = await self._work(self.preview, original)
+                            from .model_capabilities import normalize_supported_ranges
+
+                            try:
+                                orig_ranges = normalize_supported_ranges(
+                                    original.get("supported_ranges", {})
+                                )
+                                req_ranges = normalize_supported_ranges(
+                                    payload.get("supported_ranges", {})
+                                )
+                                ranges_match = orig_ranges == req_ranges
+                            except Exception:  # noqa: BLE001
+                                ranges_match = False
+                            if existing.get("expression") == source and ranges_match:
                                 rule = original
                             break
                 result = await self._work(self.preview, rule)

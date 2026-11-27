@@ -35,6 +35,7 @@ ALIASES = {
     "images",
     "audios",
     "videos",
+    "files",
     "hour",
     "weekday",
     "media",
@@ -169,7 +170,11 @@ class PricingExpression:
                 value = Decimal(token)
             except InvalidOperation as exc:
                 raise BillingExpressionError("价格表达式数值格式越界。") from exc
-            if not value.is_finite() or abs(value) > Decimal("1e18"):
+            if (
+                not value.is_finite()
+                or abs(value) > Decimal("1e18")
+                or (value != 0 and abs(value) < Decimal("1e-18"))
+            ):
                 raise BillingExpressionError("价格表达式数值越界。")
             left = ("literal", value)
         elif re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", token):

@@ -282,8 +282,7 @@ def parameter_specs(
             specs["quality"] = replace(specs["quality"], choices=choices, menu=choices)
         if "gpt-image-1-mini" in lower and "input_fidelity" in specs:
             specs["input_fidelity"] = enum("参考保真度", "low")
-        return specs
-    if kind == "video":
+    elif kind == "video":
         fields = {"duration", "resolution", "aspect_ratio", "seed"}
         if mode == "openai_video":
             fields.add("size")
@@ -752,33 +751,38 @@ def configured_capabilities(kind: str, config: dict) -> str:
     """Describe configured short/long routes without copying private fields."""
     from .model_capabilities import merge_model_ranges
 
-    config = {**config, **parameter_defaults(config, include_adapter=kind == "audio")}
+    section_defaults = parameter_defaults(config, include_adapter=kind == "audio")
+    config = {**config, **section_defaults}
     config = merge_model_ranges(config, str(config.get("model", "")))
     voice_field = {
         "minimax_speech": "minimax_voice",
         "gemini_official": "gemini_voice",
         "dashscope": "dashscope_voice",
     }
-    if kind == "audio" and "voice" in parameter_defaults(config):
+    if kind == "audio" and "voice" in section_defaults:
         config[voice_field.get(config.get("interface_mode"), "voice")] = config["voice"]
     result = [describe_capabilities(kind, config)]
     if config.get("auto_route", True):
         rules = config.get("routes", [])
         if isinstance(rules, dict):
             rules = [{"__template_key": key, **rule} for key, rule in rules.items()]
-        for rule in rules:
+        for rule in rules or []:
             effective = dict(config)
             for key, value in rule.items():
                 if value is not None and value != "" and value != "inherit":
                     effective[key] = value
-            effective.update(parameter_defaults(rule, include_adapter=kind == "audio"))
+            rule_defaults = parameter_defaults(rule, include_adapter=kind == "audio")
+            effective.update(rule_defaults)
             effective = merge_model_ranges(effective, str(effective.get("model", "")))
             if kind == "audio" and (
-                rule.get("voice") or "voice" in parameter_defaults(rule)
+                (rule.get("voice") and rule.get("voice") != "inherit")
+                or "voice" in rule_defaults
+                or "voice" in section_defaults
             ):
-                effective[voice_field.get(effective.get("interface_mode"), "voice")] = (
-                    effective["voice"]
-                )
+                if "voice" in effective:
+                    effective[voice_field.get(effective.get("interface_mode"), "voice")] = (
+                        effective["voice"]
+                    )
             info = describe_capabilities(kind, effective)
             info["route"] = rule.get("__template_key")
             if kind == "audio":

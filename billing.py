@@ -735,7 +735,7 @@ class BillingService:
         Returns:
             Expression, metadata, reservation and rule; None for free requests.
         """
-        model = str(config.get("model", ""))
+        model = str(config.get("model", "") or "").strip()
         matches = [
             rule
             for rule in (
@@ -757,6 +757,7 @@ class BillingService:
             name: config.get(name, "")
             for name in ("resolution", "quality", "size", "aspect_ratio", "voice")
         }
+        values["files"] = 0
         if media == "audio":
             voice_field = {
                 "minimax_speech": "minimax_voice",

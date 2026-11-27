@@ -540,7 +540,13 @@ class FileCollectionAndPluginFlowTest(unittest.IsolatedAsyncioTestCase):
                     ev, prompt="做一份项目汇报 PPT", target_format="ppt", use_message_media=False
                 )
             ]
-            self.assertEqual(out, ['{"status":"completed","media_type":"file","delivery":"sent"}'])
+            self.assertEqual(len(out), 1)
+            payload = json.loads(out[0])
+            self.assertEqual(payload["status"], "completed")
+            self.assertEqual(payload["media_type"], "file")
+            self.assertEqual(payload["delivery"], "sent")
+            self.assertEqual(payload["files"], ["deck.pptx"])
+            self.assertEqual(payload["text"], "已生成 PPT")
             self.assertTrue(any(type(seg).__name__ == "File" for chain in ev.sent for seg in chain))
 
 

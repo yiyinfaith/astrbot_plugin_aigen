@@ -486,6 +486,14 @@ class OfficeGenerator(ExecutorOwnerMixin):
             if normalized:
                 blocks.append(ParagraphBlock(text=normalized))
 
+        if not blocks:
+            raw_text = str(content.get("text") or content.get("content") or "").strip()
+            if raw_text:
+                for line in raw_text.splitlines():
+                    cleaned = line.strip()
+                    if cleaned:
+                        blocks.append(ParagraphBlock(text=cleaned))
+
         table_block = self._build_legacy_table_block(content.get("table"))
         if table_block is not None:
             blocks.append(table_block)
@@ -539,15 +547,17 @@ class OfficeGenerator(ExecutorOwnerMixin):
         if not sheets:
             sheets = [{"name": "Sheet1", "data": [["无数据"]]}]
 
-        for sheet_info in sheets:
-            sheet_name = sheet_info.get("name", "Sheet1")
+        for idx, sheet_info in enumerate(sheets, 1):
+            raw_sheet_name = str(sheet_info.get("name") or f"Sheet{idx}")
+            sheet_name = re.sub(r"[\[\]:*?/\\]", "_", raw_sheet_name).strip()[:31] or f"Sheet{idx}"
             sheet_data = sheet_info.get("data", [])
 
             ws = wb.create_sheet(title=sheet_name)
 
             # 写入数据
             for row_idx, row_data in enumerate(sheet_data, 1):
-                for col_idx, cell_value in enumerate(row_data, 1):
+                cells = row_data if isinstance(row_data, (list, tuple)) else [row_data]
+                for col_idx, cell_value in enumerate(cells, 1):
                     cell = ws.cell(row=row_idx, column=col_idx, value=cell_value)
 
                     # 第一行加粗
@@ -591,9 +601,9 @@ class OfficeGenerator(ExecutorOwnerMixin):
                 text_frame = slide.shapes[1].text_frame
                 text_frame.clear()
 
-                for item in content_list:
-                    p = text_frame.add_paragraph()
-                    p.text = item
+                for item_idx, item in enumerate(content_list):
+                    p = text_frame.paragraphs[0] if item_idx == 0 else text_frame.add_paragraph()
+                    p.text = str(item)
                     p.level = 0
 
         prs.save(str(file_path))

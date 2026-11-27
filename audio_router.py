@@ -169,8 +169,11 @@ def select_audio_route(
         **{key: value for key, value in config.items() if value is not None},
         **parameter_defaults(config, include_adapter=True),
     }
+    rule = {}
     if config.get("auto_route", True):
-        rules = config.get("routes", [])
+        rules = config.get("routes")
+        if not isinstance(rules, list):
+            rules = []
         matches = [
             r for r in rules if isinstance(r, dict) and r.get("__template_key") == route
         ]
@@ -184,9 +187,20 @@ def select_audio_route(
             )
         effective["model"] = model
         for key in ("interface_mode", "base_url", "api_keys", "voice"):
-            if rule.get(key) and rule[key] != "inherit":
-                effective[key] = rule[key]
-        effective.update(supplied({key: rule[key] for key in AUDIO if key in rule}))
+            value = rule.get(key)
+            if isinstance(value, str):
+                value = value.strip()
+            if value and value != "inherit":
+                effective[key] = value
+        effective.update(
+            supplied(
+                {
+                    key: rule[key]
+                    for key in AUDIO
+                    if key in rule and not (key == "voice" and rule[key] == "inherit")
+                }
+            )
+        )
         effective.update(parameter_defaults(rule, include_adapter=True))
     from .model_capabilities import allows, has_range, merge_model_ranges
 
@@ -211,25 +225,24 @@ def select_audio_route(
         **parameter_defaults(config),
         **(parameter_defaults(rule) if config.get("auto_route", True) else {}),
     }
-    effective.update(
-        validate_options(
-            "audio",
-            effective,
-            {**defaults, **options.parameters},
-            has_reference=bool(audios),
-        )
+    validated = validate_options(
+        "audio",
+        effective,
+        {**defaults, **options.parameters},
+        has_reference=bool(audios),
     )
-    if (
-        "voice" in options.parameters
-        or "voice" in defaults
-        or (config.get("auto_route", True) and rule.get("voice"))
-    ):
+    effective.update(validated)
+    rule_voice = str(rule.get("voice") or "").strip() if config.get("auto_route", True) else ""
+    explicit_voice = validated.get("voice") or (
+        rule_voice if rule_voice and rule_voice != "inherit" else ""
+    )
+    if explicit_voice:
         voice_field = {
             "minimax_speech": "minimax_voice",
             "gemini_official": "gemini_voice",
             "dashscope": "dashscope_voice",
         }.get(effective.get("interface_mode"), "voice")
-        effective[voice_field] = effective["voice"]
+        effective[voice_field] = explicit_voice
     effective["audio_route"] = route
     effective["audio_intent"] = options.mode
     return route, effective

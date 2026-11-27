@@ -136,6 +136,8 @@ def plugin_class():
     namespace = {
         "__name__": "plugin_behavior",
         "asyncio": asyncio,
+        "json": __import__("json"),
+        "math": __import__("math"),
         "re": re,
         "Path": Path,
         "datetime": datetime,

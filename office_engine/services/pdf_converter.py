@@ -31,6 +31,7 @@ from ..utils import com_application
 _PDF2DOCX_AVAILABLE = False
 _TABULA_AVAILABLE = False
 _PDFPLUMBER_AVAILABLE = False
+_PANDAS_AVAILABLE = False
 _DOCX2PDF_AVAILABLE = False
 
 try:
@@ -51,6 +52,13 @@ try:
     import pdfplumber
 
     _PDFPLUMBER_AVAILABLE = True
+except ImportError:
+    pass
+
+try:
+    import pandas  # noqa: F401
+
+    _PANDAS_AVAILABLE = True
 except ImportError:
     pass
 
@@ -85,8 +93,9 @@ class PDFConverter(ExecutorOwnerMixin):
         self._libreoffice_path = self._find_libreoffice()
         self._java_available = self._check_java()
 
-        # tabula 需要 Java，如果 Java 不可用则降级到 pdfplumber
-        tabula_usable = _TABULA_AVAILABLE and self._java_available
+        # tabula 需要 Java，且 PDF→Excel 依赖 pandas
+        tabula_usable = _TABULA_AVAILABLE and self._java_available and _PANDAS_AVAILABLE
+        pdfplumber_usable = _PDFPLUMBER_AVAILABLE and _PANDAS_AVAILABLE
 
         # Office→PDF 转换后端选择（优先级：docx2pdf > win32com > LibreOffice）
         if _IS_WINDOWS and (_DOCX2PDF_AVAILABLE or _WIN32COM_AVAILABLE):
@@ -105,7 +114,7 @@ class PDFConverter(ExecutorOwnerMixin):
         self._capabilities = {
             "office_to_pdf": office_to_pdf_available,
             "pdf_to_word": _PDF2DOCX_AVAILABLE,
-            "pdf_to_excel": tabula_usable or _PDFPLUMBER_AVAILABLE,
+            "pdf_to_excel": tabula_usable or pdfplumber_usable,
         }
 
         # 记录实际使用的 Word 转换后端
@@ -114,7 +123,7 @@ class PDFConverter(ExecutorOwnerMixin):
         # 记录实际使用的 Excel 转换后端
         if tabula_usable:
             self._excel_backend = "tabula"
-        elif _PDFPLUMBER_AVAILABLE:
+        elif pdfplumber_usable:
             self._excel_backend = "pdfplumber"
         else:
             self._excel_backend = None
@@ -261,12 +270,14 @@ class PDFConverter(ExecutorOwnerMixin):
         suffix = input_path.suffix.lower()
         if suffix not in (".doc", ".docx"):
             logger.warning(f"[PDF转换器] docx2pdf 仅支持 Word 文件，当前: {suffix}")
-            # 尝试用 win32com 作为备选
+            # 尝试用 win32com 或 LibreOffice 作为备选
             if _WIN32COM_AVAILABLE:
                 return self._office_to_pdf_win32com(input_path)
-            # 没有 win32com，抛出明确错误
+            if self._libreoffice_path:
+                return self._office_to_pdf_libreoffice(input_path, 120)
+            # 没有可用备选，抛出明确错误
             raise ValueError(
-                "docx2pdf 仅支持 Word 文件，Excel/PPT 需要安装 pywin32: pip install pywin32"
+                "docx2pdf 仅支持 Word 文件，Excel/PPT 需要安装 pywin32 或 LibreOffice"
             )
 
         def render(output_path: Path) -> None:
@@ -333,8 +344,11 @@ class PDFConverter(ExecutorOwnerMixin):
         """使用 LibreOffice 转换（跨平台）"""
 
         def render(output_path: Path) -> None:
+            profile_dir = output_path.parent / ".lo-profile"
+            profile_dir.mkdir(parents=True, exist_ok=True)
             cmd = [
                 self._libreoffice_path,
+                f"-env:UserInstallation={profile_dir.resolve().as_uri()}",
                 "--headless",
                 "--invisible",
                 "--nologo",
@@ -439,19 +453,19 @@ class PDFConverter(ExecutorOwnerMixin):
                 )
                 if result:
                     return result
+                logger.warning("[PDF转换器] tabula 未返回结果，尝试降级到 pdfplumber")
             except Exception as e:
                 logger.warning(f"[PDF转换器] tabula 转换失败，尝试 pdfplumber: {e}")
-                # 降级到 pdfplumber
-                if _PDFPLUMBER_AVAILABLE:
-                    try:
-                        return await loop.run_in_executor(
-                            self._require_executor(),
-                            self._pdf_to_excel_pdfplumber,
-                            input_path,
-                        )
-                    except Exception as e2:
-                        logger.error(f"[PDF转换器] pdfplumber 转换也失败: {e2}")
-                return None
+            if _PDFPLUMBER_AVAILABLE and _PANDAS_AVAILABLE:
+                try:
+                    return await loop.run_in_executor(
+                        self._require_executor(),
+                        self._pdf_to_excel_pdfplumber,
+                        input_path,
+                    )
+                except Exception as e2:
+                    logger.error(f"[PDF转换器] pdfplumber 转换也失败: {e2}")
+            return None
 
         if self._excel_backend == "pdfplumber":
             try:

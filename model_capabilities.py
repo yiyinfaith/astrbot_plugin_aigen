@@ -114,7 +114,7 @@ def _numeric_values(text: str) -> tuple[float, ...]:
             return tuple(range(int(low), int(high) + 1))
         return ()
     return tuple(
-        int(part) if float(part).is_integer() else float(part)
+        int(float(part)) if float(part).is_integer() else float(part)
         for part in text.split(",")
     )
 

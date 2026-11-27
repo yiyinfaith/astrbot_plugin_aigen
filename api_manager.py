@@ -21,7 +21,26 @@ from .generation_params import (
     openai_size_for_generation,
     resolve_image_generation_params,
 )
-from .utils import normalize_api_root, read_api_response, read_image_response
+from .utils import (
+    UnsafeUrlError,
+    ensure_safe_artifact_url,
+    normalize_api_root,
+    read_api_response,
+    read_image_response,
+    redact_url_for_log,
+)
+
+
+def _decode_base64_image(raw_b64: str) -> bytes:
+    """Decode standard or URL-safe base64 image payload with clean error handling."""
+    cleaned = "".join(str(raw_b64 or "").split())
+    if not cleaned:
+        raise ValueError("Empty base64 payload")
+    cleaned = cleaned.replace("-", "+").replace("_", "/")
+    pad = len(cleaned) % 4
+    if pad:
+        cleaned += "=" * (4 - pad)
+    return base64.b64decode(cleaned, validate=True)
 
 
 class ImageResult(bytes):
@@ -225,18 +244,19 @@ class ApiManager:
                 and len(data["data"]) > 0
             ):
                 item = data["data"][0]
-                if "b64_json" in item:
-                    return f"data:image/png;base64,{item['b64_json']}"
-                if "url" in item:
-                    url_value = item["url"]
-                    if isinstance(url_value, str):
+                if isinstance(item, dict):
+                    b64_val = item.get("b64_json")
+                    if isinstance(b64_val, str) and b64_val.strip():
+                        return f"data:image/png;base64,{b64_val.strip()}"
+                    url_value = item.get("url")
+                    if isinstance(url_value, str) and url_value.strip():
                         # 兼容某些接口把纯 base64 误放进 url 字段
                         pure_b64_match = re.fullmatch(
                             r"[A-Za-z0-9+/]{1000,}={0,2}", url_value.strip()
                         )
                         if pure_b64_match:
                             return f"data:image/jpeg;base64,{url_value.strip()}"
-                    return url_value
+                        return url_value.strip()
 
             # ================== 2. OpenAI Chat Completion ==================
             # 格式: {"choices": [{"message": {"content": "..."}}]}
@@ -245,9 +265,12 @@ class ApiManager:
                 "choices" in data
                 and isinstance(data["choices"], list)
                 and len(data["choices"]) > 0
+                and isinstance(data["choices"][0], dict)
             ):
                 choice = data["choices"][0]
-                message = choice.get("message", {})
+                message = choice.get("message") or {}
+                if not isinstance(message, dict):
+                    message = {}
 
                 # 优先 1: 检查非标准 "images" 字段 (某些 OneAPI/中转站实现)
                 if (
@@ -256,20 +279,21 @@ class ApiManager:
                     and len(message["images"]) > 0
                 ):
                     img = message["images"][0]
-                    if isinstance(img, str):
-                        return img  # 可能是 URL
+                    if isinstance(img, str) and img.strip():
+                        return img.strip()  # 可能是 URL
                     if isinstance(img, dict):
-                        if "url" in img:
-                            return img["url"]
+                        if isinstance(img.get("url"), str) and img["url"].strip():
+                            return img["url"].strip()
                         # 修复: 兼容 {"type": "image_url", "image_url": {"url": "..."}} 结构
                         if "image_url" in img:
-                            if isinstance(img["image_url"], str):
-                                return img["image_url"]
+                            if isinstance(img["image_url"], str) and img["image_url"].strip():
+                                return img["image_url"].strip()
                             if (
                                 isinstance(img["image_url"], dict)
-                                and "url" in img["image_url"]
+                                and isinstance(img["image_url"].get("url"), str)
+                                and img["image_url"]["url"].strip()
                             ):
-                                return img["image_url"]["url"]
+                                return img["image_url"]["url"].strip()
 
                 # 优先 2: 检查 tool_calls (Function Calling 格式)
                 if "tool_calls" in message and isinstance(message["tool_calls"], list):
@@ -290,16 +314,15 @@ class ApiManager:
                                 "data",
                                 "image_data",
                             ]:
-                                if k in args:
-                                    value = args[k]
-                                    if k == "b64_json" and isinstance(value, str):
+                                if isinstance(args, dict) and isinstance(args.get(k), str) and args[k].strip():
+                                    value = args[k].strip()
+                                    if k == "b64_json":
                                         return f"data:image/png;base64,{value}"
-                                    if isinstance(value, str):
-                                        pure_b64_match = re.fullmatch(
-                                            r"[A-Za-z0-9+/]{1000,}={0,2}", value.strip()
-                                        )
-                                        if pure_b64_match:
-                                            return f"data:image/jpeg;base64,{value.strip()}"
+                                    pure_b64_match = re.fullmatch(
+                                        r"[A-Za-z0-9+/]{1000,}={0,2}", value
+                                    )
+                                    if pure_b64_match:
+                                        return f"data:image/jpeg;base64,{value}"
                                     return value
 
                             # 尝试深度遍历寻找 base64 或 url
@@ -384,25 +407,46 @@ class ApiManager:
                 "candidates" in data
                 and isinstance(data["candidates"], list)
                 and len(data["candidates"]) > 0
+                and isinstance(data["candidates"][0], dict)
             ):
                 candidate = data["candidates"][0]
-                if "content" in candidate and "parts" in candidate["content"]:
-                    parts = candidate["content"]["parts"]
-                    if parts and isinstance(parts, list):
-                        # 优先找 inlineData
-                        for part in parts:
-                            if "inlineData" in part:
-                                mime = part["inlineData"].get("mimeType", "image/png")
-                                d = part["inlineData"].get("data", "")
-                                return f"data:{mime};base64,{d}"
+                cand_content = candidate.get("content")
+                if isinstance(cand_content, dict) and isinstance(cand_content.get("parts"), list):
+                    parts = cand_content["parts"]
+                    # 优先找 inlineData
+                    for part in parts:
+                        if not isinstance(part, dict):
+                            continue
+                        inline = part.get("inlineData") or part.get("inline_data")
+                        if isinstance(inline, dict) and isinstance(inline.get("data"), str) and inline["data"].strip():
+                            mime = inline.get("mimeType") or inline.get("mime_type") or "image/png"
+                            return f"data:{mime};base64,{inline['data'].strip()}"
 
-                        # 其次找 text 里的链接
-                        texts = [p.get("text", "") for p in parts if "text" in p]
-                        content = "\n".join(texts)
+                    # 其次找 text 里的链接
+                    texts = [
+                        p["text"]
+                        for p in parts
+                        if isinstance(p, dict) and isinstance(p.get("text"), str)
+                    ]
+                    content = "\n".join(texts)
 
             # ================== Common Content Extraction ==================
             # 如果从 ChatCompletion 或 Gemini Text 中提取到了文本内容，尝试解析 URL 或 Base64
-            if content:
+            if isinstance(content, list):
+                text_pieces = []
+                for part in content:
+                    if isinstance(part, str):
+                        text_pieces.append(part)
+                    elif isinstance(part, dict):
+                        iu = part.get("image_url")
+                        if isinstance(iu, str) and iu.strip():
+                            return iu.strip()
+                        if isinstance(iu, dict) and isinstance(iu.get("url"), str) and iu["url"].strip():
+                            return iu["url"].strip()
+                        if isinstance(part.get("text"), str):
+                            text_pieces.append(part["text"])
+                content = "\n".join(text_pieces)
+            if isinstance(content, str) and content:
                 # 0. 尝试提取其中包含的 data URI (最宽泛的匹配策略)
                 # 能够匹配 markdown 内部、纯文本、或者被截断的内容
                 # [Fix] 增强正则兼容性: 允许 urlsafe base64 (-_), 允许 mime type 包含特殊字符
@@ -471,6 +515,8 @@ class ApiManager:
                 chunk = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(chunk, dict):
+                continue
             for candidate in chunk.get("candidates", []) or []:
                 if isinstance(candidate, dict):
                     candidates.append(candidate)
@@ -511,11 +557,15 @@ class ApiManager:
                 chunk = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(chunk, dict):
+                continue
             saw_json = True
             if isinstance(chunk.get("response"), dict):
                 response_data.update(chunk["response"])
             if isinstance(chunk.get("output"), list):
-                output_items.extend(chunk["output"])
+                output_items.extend(
+                    item for item in chunk["output"] if isinstance(item, dict)
+                )
             if isinstance(chunk.get("item"), dict):
                 output_items.append(chunk["item"])
         if output_items and not response_data.get("output"):
@@ -630,14 +680,15 @@ class ApiManager:
         for source in sources:
             try:
                 if source.startswith("data:"):
-                    result = base64.b64decode(
-                        "".join(source.split(",", 1)[1].split()), validate=True
-                    )
+                    result = _decode_base64_image(source.split(",", 1)[1])
                 else:
                     result = await self._download_result_image(
                         source, proxy, base_url, _image_url_expiry(data, source)
                     )
                 results.append(result)
+            except UnsafeUrlError as exc:
+                track(state="failed")
+                results.append(str(exc))
             except ImageDownloadError as exc:
                 if len(sources) == 1:
                     raise
@@ -919,7 +970,7 @@ class ApiManager:
         return any(keyword in error_lower for keyword in keywords)
 
     async def _parse_images_api_success_response(
-        self, resp_text: str, proxy: str = None
+        self, resp_text: str, proxy: str = None, base_url: str = None
     ) -> bytes | ImageBatch | str:
         """统一解析 Images API 成功响应"""
         try:
@@ -940,7 +991,12 @@ class ApiManager:
                     continue
             if not stream_items:
                 return f"数据解析失败: 返回内容不是 JSON. 内容: {resp_text[:100]}..."
-            res_data = stream_items[-1]
+            res_data = next(
+                (item for item in reversed(stream_items) if isinstance(item, dict)),
+                None,
+            )
+            if not isinstance(res_data, dict):
+                return f"数据解析失败: 返回内容不是 JSON 对象. 内容: {resp_text[:100]}..."
             completed = [
                 item
                 for item in stream_items
@@ -951,7 +1007,7 @@ class ApiManager:
             ]
             if completed:
                 res_data = {**res_data, "data": completed}
-            elif isinstance(res_data, dict) and "data" not in res_data:
+            elif "data" not in res_data:
                 generated = []
                 for item in stream_items:
                     if isinstance(item, dict) and isinstance(item.get("data"), list):
@@ -959,14 +1015,17 @@ class ApiManager:
                 if generated:
                     res_data = {**res_data, "data": generated}
 
-        if "error" in res_data:
+        if not isinstance(res_data, dict):
+            return f"数据解析失败: 返回内容不是 JSON 对象. 内容: {resp_text[:100]}..."
+
+        if res_data.get("error"):
             track(state="failed")
             return json.dumps(res_data["error"], ensure_ascii=False)
 
         sources = self.extract_image_urls(res_data)
         if not sources:
             return f"Images API 返回成功但未找到图片数据。Raw: {str(res_data)[:200]}..."
-        return await self._load_image_results(sources, res_data, proxy)
+        return await self._load_image_results(sources, res_data, proxy, base_url)
 
     async def _call_images_api_multipart(
         self,
@@ -1142,10 +1201,13 @@ class ApiManager:
                         )
 
                     return await self._parse_images_api_success_response(
-                        resp_text, proxy
+                        resp_text, proxy, base_url
                     )
 
             return f"Images API Multipart Error: 未找到可用接口地址 | Candidates: {candidate_urls}"
+        except UnsafeUrlError as exc:
+            track(state="failed")
+            return str(exc)
         except ImageDownloadError:
             raise
         except asyncio.TimeoutError:
@@ -1372,13 +1434,16 @@ class ApiManager:
                         )
 
                     return await self._parse_images_api_success_response(
-                        resp_text, proxy
+                        resp_text, proxy, base_url
                     )
 
             return (
                 f"Images API Error: 未找到可用接口地址 | Candidates: {candidate_urls}"
             )
 
+        except UnsafeUrlError as exc:
+            track(state="failed")
+            return str(exc)
         except ImageDownloadError:
             raise
         except asyncio.TimeoutError:
@@ -1513,18 +1578,21 @@ class ApiManager:
                     error_message = response_text
                     try:
                         error_data = json.loads(response_text)
-                        error_message = json.dumps(
-                            error_data.get("error", error_data), ensure_ascii=False
-                        )
+                        if isinstance(error_data, dict):
+                            error_message = json.dumps(
+                                error_data.get("error", error_data), ensure_ascii=False
+                            )
+                        else:
+                            error_message = json.dumps(error_data, ensure_ascii=False)
                     except json.JSONDecodeError:
                         pass
                     return (
                         f"Response API Error {response.status}: "
-                        f"{error_message[:300]} | URL: {url}"
+                        f"{error_message[:300]} | URL: {redact_url_for_log(url)}"
                     )
 
                 if "<html" in response_text.lower():
-                    return f"HTTP 200: 服务端返回了网页而非图片接口数据 | URL: {url}"
+                    return f"HTTP 200: 服务端返回了网页而非图片接口数据 | URL: {redact_url_for_log(url)}"
 
                 try:
                     response_data = json.loads(response_text)
@@ -1536,7 +1604,13 @@ class ApiManager:
                             f"内容: {response_text[:100]}..."
                         )
 
-                if "error" in response_data:
+                if not isinstance(response_data, dict):
+                    return (
+                        "数据解析失败: 返回内容不是 JSON 对象. "
+                        f"内容: {response_text[:100]}..."
+                    )
+
+                if response_data.get("error"):
                     track(state="failed")
                     return json.dumps(response_data["error"], ensure_ascii=False)
 
@@ -1554,6 +1628,9 @@ class ApiManager:
                     "Response API 请求成功但未找到图片数据。"
                     f"Raw: {str(response_data)[:300]}..."
                 )
+        except UnsafeUrlError as exc:
+            track(state="failed")
+            return str(exc)
         except ImageDownloadError:
             raise
         except asyncio.TimeoutError:
@@ -1648,8 +1725,14 @@ class ApiManager:
         if not img_url:
             raise ImageDownloadError("结果图片地址为空", "", url_expires_at)
 
-        track(state="completed")
         img_url = self._resolve_result_image_url(img_url, base_url)
+        base_host = (urlsplit(str(base_url or "")).hostname or "").lower()
+        try:
+            ensure_safe_artifact_url(img_url, base_host)
+        except UnsafeUrlError:
+            track(state="failed")
+            raise
+        track(state="completed")
         proxy = self._get_request_proxy(img_url, proxy)
 
         session = await self._get_session()
@@ -1675,6 +1758,7 @@ class ApiManager:
 
         parsed = urlparse(img_url)
         host = (parsed.netloc or "").lower()
+
         should_try_dual_route = bool(proxy) and any(
             keyword in host
             for keyword in [
@@ -1701,43 +1785,65 @@ class ApiManager:
             active_session = current_session or session
             route_start = asyncio.get_running_loop().time()
             try:
-                async with active_session.get(
-                    img_url, proxy=current_proxy, timeout=timeout, headers=headers
-                ) as img_resp:
-                    if img_resp.status != 200:
-                        return (
-                            route_name,
-                            None,
-                            f"下载结果图失败，HTTP {img_resp.status}",
+                current = img_url
+                for _hop in range(6):
+                    hop_proxy = self._get_request_proxy(current, current_proxy)
+                    async with active_session.get(
+                        current,
+                        proxy=hop_proxy,
+                        timeout=timeout,
+                        headers=headers,
+                        allow_redirects=False,
+                    ) as img_resp:
+                        if img_resp.status in {301, 302, 303, 307, 308}:
+                            loc = img_resp.headers.get("Location")
+                            if not loc:
+                                return route_name, None, "下载结果图重定向缺少 Location"
+                            current = urljoin(current, loc)
+                            ensure_safe_artifact_url(current, base_host)
+                            continue
+                        if img_resp.status != 200:
+                            return (
+                                route_name,
+                                None,
+                                f"下载结果图失败，HTTP {img_resp.status}",
+                            )
+
+                        data = await read_image_response(img_resp)
+                        if not data:
+                            return route_name, None, "下载结果图失败，返回内容为空"
+
+                        elapsed = asyncio.get_running_loop().time() - route_start
+                        logger.info(
+                            f"结果图下载成功 ({elapsed:.2f}s) | 路线: {route_name} | host: {host}"
                         )
-
-                    data = await read_image_response(img_resp)
-                    if not data:
-                        return route_name, None, "下载结果图失败，返回内容为空"
-
-                    elapsed = asyncio.get_running_loop().time() - route_start
-                    logger.info(
-                        f"结果图下载成功 ({elapsed:.2f}s) | 路线: {route_name} | host: {host}"
-                    )
-                    self._last_download_metrics = {
-                        "download_duration": elapsed,
-                        "download_route": route_name,
-                    }
-                    return route_name, data, ""
+                        self._last_download_metrics = {
+                            "download_duration": elapsed,
+                            "download_route": route_name,
+                        }
+                        return route_name, data, ""
+                return route_name, None, "下载结果图重定向次数过多"
+            except UnsafeUrlError:
+                track(state="failed")
+                raise
             except asyncio.TimeoutError:
                 return route_name, None, f"下载结果图超时 ({timeout_val}s)"
             except Exception as e:
                 return route_name, None, str(e) or type(e).__name__
 
         last_error = ""
+        safe_log_url = redact_url_for_log(img_url)[:120]
         if should_try_dual_route:
-            logger.info(f"结果图下载启用直连/代理并发抢跑: {img_url[:120]}")
+            logger.info(f"结果图下载启用直连/代理并发抢跑: {safe_log_url}")
             for attempt in range(1, attempts + 1, 2):
-                tasks = [
-                    asyncio.create_task(_download_once(None, "direct")),
-                ]
                 if attempt < attempts:
-                    tasks.append(asyncio.create_task(_download_once(proxy, "proxy")))
+                    tasks = [
+                        asyncio.create_task(_download_once(None, "direct")),
+                        asyncio.create_task(_download_once(proxy, "proxy")),
+                    ]
+                else:
+                    # Single remaining attempt: honor the user's configured proxy.
+                    tasks = [asyncio.create_task(_download_once(proxy, "proxy"))]
                 route_errors = {}
                 try:
                     for completed in asyncio.as_completed(tasks):
@@ -1748,7 +1854,7 @@ class ApiManager:
                                     pending.cancel()
                             if route_name == "direct":
                                 logger.info(
-                                    f"结果图下载通过直连优先成功: {img_url[:120]}"
+                                    f"结果图下载通过直连优先成功: {safe_log_url}"
                                 )
                             return ImageResult(
                                 data,
@@ -1763,25 +1869,29 @@ class ApiManager:
                     await asyncio.gather(*tasks, return_exceptions=True)
 
                 last_error = (
-                    route_errors.get("direct")
-                    or route_errors.get("proxy")
+                    route_errors.get("proxy")
+                    or route_errors.get("direct")
                     or "未知下载错误"
                 )
                 if attempt + 1 < attempts:
                     logger.warning(
-                        f"结果图并发下载失败，准备重试: {img_url[:120]} | {route_errors}"
+                        f"结果图并发下载失败，准备重试: {safe_log_url} | {route_errors}"
                     )
                     await asyncio.sleep(min(2 * attempt, 5))
         elif should_try_ipv4_race:
-            logger.info(f"结果图下载启用默认直连/IPv4直连并发抢跑: {img_url[:120]}")
+            logger.info(f"结果图下载启用默认直连/IPv4直连并发抢跑: {safe_log_url}")
             for attempt in range(1, attempts + 1, 2):
-                ipv4_session = aiohttp.ClientSession(
-                    connector=aiohttp.TCPConnector(family=socket.AF_INET)
+                ipv4_session = (
+                    aiohttp.ClientSession(
+                        connector=aiohttp.TCPConnector(family=socket.AF_INET)
+                    )
+                    if attempt < attempts
+                    else None
                 )
                 tasks = [
                     asyncio.create_task(_download_once(None, "direct")),
                 ]
-                if attempt < attempts:
+                if ipv4_session is not None:
                     tasks.append(
                         asyncio.create_task(
                             _download_once(None, "direct-ipv4", ipv4_session)
@@ -1797,7 +1907,7 @@ class ApiManager:
                                     pending.cancel()
                             if route_name == "direct-ipv4":
                                 logger.info(
-                                    f"结果图下载通过 IPv4 直连优先成功: {img_url[:120]}"
+                                    f"结果图下载通过 IPv4 直连优先成功: {safe_log_url}"
                                 )
                             return ImageResult(
                                 data,
@@ -1810,7 +1920,8 @@ class ApiManager:
                         if not pending.done():
                             pending.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
-                    await ipv4_session.close()
+                    if ipv4_session is not None:
+                        await ipv4_session.close()
 
                 last_error = (
                     route_errors.get("direct")
@@ -1819,7 +1930,7 @@ class ApiManager:
                 )
                 if attempt + 1 < attempts:
                     logger.warning(
-                        f"结果图直连/IPv4并发下载失败，准备重试: {img_url[:120]} | {route_errors}"
+                        f"结果图直连/IPv4并发下载失败，准备重试: {safe_log_url} | {route_errors}"
                     )
                     await asyncio.sleep(min(2 * attempt, 5))
         else:
@@ -1841,7 +1952,7 @@ class ApiManager:
                     if attempt < attempts:
                         await asyncio.sleep(min(2 * attempt, 5))
 
-        logger.error(f"结果图下载失败: {img_url[:120]} | {last_error}")
+        logger.error(f"结果图下载失败: {safe_log_url} | {last_error}")
         raise ImageDownloadError(
             f"结果图片下载失败: {last_error}",
             img_url,
@@ -2175,6 +2286,7 @@ class ApiManager:
                     json=payload,
                     headers=headers,
                     proxy=current_proxy,
+                    allow_redirects=False if "x-goog-api-key" in headers else True,
                     timeout=timeout,
                 ) as resp:
                     resp_text = await read_api_response(resp)
@@ -2312,7 +2424,7 @@ class ApiManager:
                     res_data = self._parse_gemini_stream_response(resp_text)
                     if res_data is None:
                         return f"数据解析失败: Gemini 流式响应无法解析. 内容: {resp_text[:100]}..."
-                elif "data: " in resp_text:
+                elif "data:" in resp_text:
                     full_content = ""
                     tool_calls_buffer = {}  # {index: "arguments"}
 
@@ -2324,67 +2436,69 @@ class ApiManager:
 
                     for line in lines:
                         line = line.strip()
-                        if line.startswith("data: ") and line != "data: [DONE]":
+                        if line.startswith("data:"):
+                            chunk_str = line[5:].strip()
+                            if not chunk_str or chunk_str == "[DONE]":
+                                continue
                             try:
-                                chunk_str = line[6:]
-                                if not chunk_str:
-                                    continue
                                 chunk = json.loads(chunk_str)
+                                if not isinstance(chunk, dict):
+                                    continue
                                 valid_stream = True
-                                if "choices" in chunk and chunk["choices"]:
-                                    delta = chunk["choices"][0].get("delta", {})
+                                choices = chunk.get("choices")
+                                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                                    delta = choices[0].get("delta")
+                                    if isinstance(delta, dict):
+                                        d_content = delta.get("content")
+                                        if isinstance(d_content, str):
+                                            full_content += d_content
+                                        elif isinstance(d_content, list):
+                                            for part in d_content:
+                                                if isinstance(part, dict):
+                                                    if isinstance(part.get("text"), str):
+                                                        full_content += part["text"]
+                                                    iu = part.get("image_url")
+                                                    if isinstance(iu, str) and iu.strip():
+                                                        extracted_urls.append(iu.strip())
+                                                    elif isinstance(iu, dict) and isinstance(iu.get("url"), str) and iu["url"].strip():
+                                                        extracted_urls.append(iu["url"].strip())
 
-                                    if "content" in delta and delta["content"]:
-                                        full_content += delta["content"]
+                                        if isinstance(delta.get("tool_calls"), list):
+                                            for tc in delta["tool_calls"]:
+                                                if not isinstance(tc, dict):
+                                                    continue
+                                                idx = tc.get("index", 0)
+                                                if idx not in tool_calls_buffer:
+                                                    tool_calls_buffer[idx] = ""
+                                                func = tc.get("function")
+                                                if isinstance(func, dict) and isinstance(func.get("arguments"), str):
+                                                    tool_calls_buffer[idx] += func["arguments"]
 
-                                    if "tool_calls" in delta and delta["tool_calls"]:
-                                        for tc in delta["tool_calls"]:
-                                            idx = tc.get("index", 0)
-                                            if idx not in tool_calls_buffer:
-                                                tool_calls_buffer[idx] = ""
-                                            if (
-                                                "function" in tc
-                                                and "arguments" in tc["function"]
-                                            ):
-                                                tool_calls_buffer[idx] += tc[
-                                                    "function"
-                                                ]["arguments"]
+                                        if isinstance(delta.get("images"), list):
+                                            extracted_images.extend(delta["images"])
+                                        if isinstance(delta.get("data"), list):
+                                            extracted_data_arr.extend(delta["data"])
+                                        if "image_url" in delta:
+                                            image_url = delta["image_url"]
+                                            if isinstance(image_url, str) and image_url.strip():
+                                                extracted_urls.append(image_url.strip())
+                                            elif isinstance(image_url, dict) and isinstance(image_url.get("url"), str) and image_url["url"].strip():
+                                                extracted_urls.append(image_url["url"].strip())
+                                        if isinstance(delta.get("url"), str) and delta["url"].strip():
+                                            extracted_urls.append(delta["url"].strip())
 
-                                    if "images" in delta and isinstance(
-                                        delta["images"], list
-                                    ):
-                                        extracted_images.extend(delta["images"])
-                                    if "data" in delta and isinstance(
-                                        delta["data"], list
-                                    ):
-                                        extracted_data_arr.extend(delta["data"])
-                                    if "image_url" in delta:
-                                        image_url = delta["image_url"]
-                                        if isinstance(image_url, str):
-                                            extracted_urls.append(image_url)
-                                        elif isinstance(
-                                            image_url, dict
-                                        ) and image_url.get("url"):
-                                            extracted_urls.append(image_url["url"])
-                                    if "url" in delta and isinstance(delta["url"], str):
-                                        extracted_urls.append(delta["url"])
-
-                                if "images" in chunk and isinstance(
-                                    chunk["images"], list
-                                ):
+                                if isinstance(chunk.get("images"), list):
                                     extracted_images.extend(chunk["images"])
-                                if "data" in chunk and isinstance(chunk["data"], list):
+                                if isinstance(chunk.get("data"), list):
                                     extracted_data_arr.extend(chunk["data"])
                                 if "image_url" in chunk:
                                     image_url = chunk["image_url"]
-                                    if isinstance(image_url, str):
-                                        extracted_urls.append(image_url)
-                                    elif isinstance(image_url, dict) and image_url.get(
-                                        "url"
-                                    ):
-                                        extracted_urls.append(image_url["url"])
-                                if "url" in chunk and isinstance(chunk["url"], str):
-                                    extracted_urls.append(chunk["url"])
+                                    if isinstance(image_url, str) and image_url.strip():
+                                        extracted_urls.append(image_url.strip())
+                                    elif isinstance(image_url, dict) and isinstance(image_url.get("url"), str) and image_url["url"].strip():
+                                        extracted_urls.append(image_url["url"].strip())
+                                if isinstance(chunk.get("url"), str) and chunk["url"].strip():
+                                    extracted_urls.append(chunk["url"].strip())
                             except Exception:  # noqa: BLE001
                                 pass
 
@@ -2421,9 +2535,11 @@ class ApiManager:
                                 if '"error"' in line:
                                     try:
                                         chunk = json.loads(
-                                            line.replace("data: ", "").strip()
+                                            line.lstrip()[5:].strip()
+                                            if line.lstrip().startswith("data:")
+                                            else line.strip()
                                         )
-                                        if "error" in chunk:
+                                        if isinstance(chunk, dict) and chunk.get("error"):
                                             return json.dumps(
                                                 chunk["error"], ensure_ascii=False
                                             )
@@ -2448,7 +2564,10 @@ class ApiManager:
                             .replace("\\", "")
                         )
                         if img_url.startswith("data:"):
-                            return base64.b64decode(img_url.split(",")[-1])
+                            try:
+                                return _decode_base64_image(img_url.split(",", 1)[-1])
+                            except ValueError:
+                                pass
 
                     pure_b64_match = re.search(
                         r'"([A-Za-z0-9+/]{1000,}={0,2})"', resp_text
@@ -2457,12 +2576,17 @@ class ApiManager:
                         logger.warning(
                             "在非JSON/非标准流解析失败分支中找到了纯base64，已挽救"
                         )
-                        img_url = f"data:image/png;base64,{pure_b64_match.group(1)}"
-                        return base64.b64decode(img_url.split(",")[-1])
+                        try:
+                            return _decode_base64_image(pure_b64_match.group(1))
+                        except ValueError:
+                            pass
 
-                    return f"数据解析失败: 返回内容不是 JSON. 内容: {resp_text[:100]}... | URL: {active_url}"
+                    return f"数据解析失败: 返回内容不是 JSON. 内容: {resp_text[:100]}... | URL: {redact_url_for_log(active_url)}"
 
-            if "error" in res_data:
+            if not isinstance(res_data, dict):
+                return f"数据解析失败: 返回内容不是 JSON 对象. 内容: {resp_text[:100]}..."
+
+            if res_data.get("error"):
                 track(state="failed")
                 return json.dumps(res_data["error"], ensure_ascii=False)
 
@@ -2510,12 +2634,6 @@ class ApiManager:
                         .replace(" ", "")
                         .replace("\\", "")
                     )
-
-            if not img_url:
-                raw_resp_url_match = re.search(r'(https?://[^\s<>")\]]+)', resp_text)
-                if raw_resp_url_match:
-                    logger.warning("在原始流响应中找到了图片URL，已挽救")
-                    img_url = raw_resp_url_match.group(1).rstrip(")>,'\".")
 
             if not img_url:
                 # Gemini 特殊错误诊断 (原生 API)
@@ -2596,7 +2714,10 @@ class ApiManager:
                     "total_duration": asyncio.get_running_loop().time() - call_start,
                     "download_route": "inline-base64",
                 }
-                return base64.b64decode(img_url.split(",")[-1])
+                try:
+                    return _decode_base64_image(img_url.split(",", 1)[-1])
+                except ValueError:
+                    return "接口返回了无法解码的图片数据。"
 
             # 如果是 URL，需要再次下载（增加重试与容错，避免外链偶发失败）
             upstream_duration = asyncio.get_running_loop().time() - call_start
@@ -2617,6 +2738,9 @@ class ApiManager:
             }
             return result
 
+        except UnsafeUrlError as exc:
+            track(state="failed")
+            return str(exc)
         except ImageDownloadError:
             raise
         except asyncio.TimeoutError:

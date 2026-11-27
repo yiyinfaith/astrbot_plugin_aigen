@@ -158,6 +158,9 @@ def detect_direct_local_conversion(
 
     if target in PDF_CONVERTIBLE_TARGETS and all(s == ".pdf" for s in suffixes):
         if is_simple_conversion_prompt(options.prompt, target):
+            sub_cfg = _sub_config(effective, target)
+            if not sub_cfg.get("enable", True):
+                return None
             return ("pdf_to_office", target)
 
     return None
