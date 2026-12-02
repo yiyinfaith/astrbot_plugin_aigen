@@ -12,8 +12,8 @@ from astrbot.api import logger
 from ..export_artifacts import write_owned_export_metadata
 
 try:
-    from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
-except ModuleNotFoundError:  # pragma: no cover - test fallback
+    from astrbot.api.util import get_astrbot_plugin_data_path
+except (ModuleNotFoundError, ImportError):  # pragma: no cover - test fallback
 
     def get_astrbot_plugin_data_path() -> str:
         return str(Path.cwd() / ".tmp_services")

@@ -11,9 +11,8 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from astrbot.api import logger
 
 try:
-    from astrbot.api.event import AstrMessageEvent
-    from astrbot.core.message.message_event_result import MessageChain
-except ModuleNotFoundError:  # pragma: no cover - test fallback
+    from astrbot.api.event import AstrMessageEvent, MessageChain
+except (ModuleNotFoundError, ImportError):  # pragma: no cover - test fallback
     AstrMessageEvent = object  # type: ignore[misc,assignment]
     MessageChain = None  # type: ignore[assignment]
 

@@ -4,7 +4,7 @@ const { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } =
 // below renders its plain DOM control and the 400+ KB library is never loaded.
 export const glassState = reactive({ enabled: false });
 
-const ASSET_VERSION = "1.5.0";
+const ASSET_VERSION = "1.5.4";
 let libraryLoading = null;
 
 function loadLibrary() {

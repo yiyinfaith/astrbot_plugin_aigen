@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.5.4
+
+- 适配 AstrBot v4.30.0：
+  - 将 `excel_script_service.py` 中的计算机运行环境导入更新为 `astrbot.core.astr_agent_runtime.computer.computer_client`。
+  - 统一使用 `astrbot.api.AstrBotConfig`、`astrbot.api.util.get_astrbot_plugin_data_path`、`astrbot.api.event.MessageChain` 等新版公共 API。
+  - 更新 `metadata.yaml`（`astrbot_version: ">=4.30.0,<5"`、`category: media`、显式声明 `views` 管理页面）并同步更新管理中心静态资源缓存版本键。
+
 ## v1.5.2
 
 - 新增「📄 生文件设置」模块：完整接入文件生成与处理能力（Word / Excel / PPT / PDF 及文本代码文件），并与生图、生视频、生音频统一架构与交互风格。
