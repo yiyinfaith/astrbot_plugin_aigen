@@ -31,7 +31,7 @@ from .runtime_config import (
 )
 
 try:
-    from astrbot.core.computer.computer_client import (
+    from astrbot.core.astr_agent_runtime.computer.computer_client import (
         get_booter as _get_computer_booter,
     )
 except ImportError:  # pragma: no cover - depends on AstrBot runtime

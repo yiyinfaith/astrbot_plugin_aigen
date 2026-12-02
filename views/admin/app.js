@@ -9,7 +9,7 @@ import {
   GlassOrb,
   pageTabs,
   setLiquidGlass,
-} from "./glass.js?v=1.5.0";
+} from "./glass.js?v=1.5.4";
 
 const { createApp } = window.Vue;
 const payloadOf = (result) => (result?.status === "ok" && "data" in result ? result.data : result);

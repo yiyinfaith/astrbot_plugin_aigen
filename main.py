@@ -18,7 +18,7 @@ from time import monotonic
 from typing import Any, ClassVar
 
 import aiohttp
-from astrbot.api import logger
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import (
     File,
@@ -30,7 +30,6 @@ from astrbot.api.message_components import (
     Video,
 )
 from astrbot.api.star import Context, Star, StarTools
-from astrbot.core import AstrBotConfig
 
 from .api_manager import ApiManager, ImageBatch, ImageDownloadError
 from .audio_api_manager import AudioApiManager, AudioDownloadError
