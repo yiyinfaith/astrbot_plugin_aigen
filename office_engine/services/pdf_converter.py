@@ -12,7 +12,9 @@ PDF 转换器模块
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
+import signal
 import subprocess
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -70,6 +72,49 @@ if _IS_WINDOWS:
         _DOCX2PDF_AVAILABLE = True
     except ImportError:
         pass
+
+
+def _run_process_group(cmd: list[str], timeout: float) -> None:
+    """Run LibreOffice and, on timeout, stop its worker process as well.
+
+    ``soffice`` only starts ``soffice.bin``; killing just the launcher leaves the
+    hung worker running with a few hundred megabytes of memory.
+    """
+    posix = os.name == "posix"
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=posix,
+    )
+    try:
+        _, stderr = process.communicate(timeout=timeout)
+    except BaseException:
+        if posix:
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+        process.kill()
+        process.communicate()
+        raise
+    if process.returncode != 0:
+        raise RuntimeError(f"LibreOffice 返回错误: {stderr}")
+
+
+def _write_tables(writer, tables) -> None:
+    """Write (sheet name, DataFrame) pairs, dropping characters Excel rejects."""
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+    def clean(value):
+        return ILLEGAL_CHARACTERS_RE.sub("", value) if isinstance(value, str) else value
+
+    for sheet_name, table in tables:
+        # PDF text may contain control characters from unmapped glyphs; one of
+        # them would otherwise fail the whole conversion.
+        table = table.apply(lambda column: column.map(clean))
+        table.columns = [clean(name) for name in table.columns]
+        table.to_excel(writer, sheet_name=sheet_name[:31], index=False)
 
 
 class PDFConverter(ExecutorOwnerMixin):
@@ -362,15 +407,7 @@ class PDFConverter(ExecutorOwnerMixin):
 
             logger.debug(f"[PDF转换器] 执行命令: {' '.join(cmd)}")
 
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=timeout,
-                text=True,
-            )
-
-            if result.returncode != 0:
-                raise RuntimeError(f"LibreOffice 返回错误: {result.stderr}")
+            _run_process_group(cmd, timeout)
 
         try:
             return self._run_conversion(input_path, ".pdf", render)
@@ -501,11 +538,13 @@ class PDFConverter(ExecutorOwnerMixin):
 
             # 写入 Excel，每个表格一个工作表
             with pd.ExcelWriter(str(output_path), engine="openpyxl") as writer:
-                for i, table in enumerate(tables):
-                    sheet_name = f"表格_{i + 1}" if len(tables) > 1 else "Sheet1"
-                    # 限制工作表名称长度
-                    sheet_name = sheet_name[:31]
-                    table.to_excel(writer, sheet_name=sheet_name, index=False)
+                _write_tables(
+                    writer,
+                    (
+                        (f"表格_{i + 1}" if len(tables) > 1 else "Sheet1", table)
+                        for i, table in enumerate(tables)
+                    ),
+                )
 
         try:
             return self._run_conversion(input_path, ".xlsx", render)
@@ -535,9 +574,13 @@ class PDFConverter(ExecutorOwnerMixin):
 
             # 写入 Excel
             with pd.ExcelWriter(str(output_path), engine="openpyxl") as writer:
-                for i, (page_num, table) in enumerate(all_tables):
-                    sheet_name = f"页{page_num}_表{i + 1}"[:31]
-                    table.to_excel(writer, sheet_name=sheet_name, index=False)
+                _write_tables(
+                    writer,
+                    (
+                        (f"页{page_num}_表{i + 1}", table)
+                        for i, (page_num, table) in enumerate(all_tables)
+                    ),
+                )
 
         try:
             return self._run_conversion(input_path, ".xlsx", render)

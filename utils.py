@@ -401,10 +401,11 @@ def extract_image_urls_from_text(text: str) -> list[str]:
     image_urls = []
 
     # 网络 URL；结尾断言需单独允许字符串末尾（字符集中的 $ 只是普通字符）。
+    # 中文标点不属于 URL，链接后直接跟中文（“…/a.png，改成蓝色”）也要能识别。
+    stop = r"\s<>\"'\)，。；：、！？（）【】《》“”‘’"
+    end = rf"(?=[{stop}|\u3400-\u9fff]|$)"
     url_patterns = [
-        r'https?://[^\s<>"\'\)]+\.(?:jpg|jpeg|png|gif|bmp|webp)(?:\?[^\s<>"\'\)]*)?(?=[\s<>"\'\)|]|$)',
-        r'https?://[^\s<>"\'\)]+/(?:s\d+/|upload/|image/|img/|pic/)[^\s<>"\'\)]+\.(?:jpg|jpeg|png|gif|bmp|webp)(?:\?[^\s<>"\'\)]*)?(?=[\s<>"\'\)|]|$)',
-        r'https?://youke\d+\.picui\.cn/[^\s<>"\'\)]+\.(?:jpg|jpeg|png|gif|bmp|webp)(?:\?[^\s<>"\'\)]*)?(?=[\s<>"\'\)|]|$)',
+        rf"https?://[^{stop}]+\.(?:jpg|jpeg|png|gif|bmp|webp)(?:\?[^{stop}]*)?{end}",
     ]
     for pattern in url_patterns:
         matches = re.findall(pattern, text, re.IGNORECASE)

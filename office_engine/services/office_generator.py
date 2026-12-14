@@ -233,6 +233,12 @@ class OfficeGenerator(ExecutorOwnerMixin):
         data = []
         for line in lines:
             if "|" in line:
+                # Models usually answer with Markdown tables: drop the outer
+                # pipes and the "|---|:--:|" ruler under the header.
+                if re.fullmatch(r"\|?(?:\s*:?-{2,}:?\s*\|)+(?:\s*:?-{2,}:?\s*)?", line):
+                    continue
+                if len(line) > 2 and line.startswith("|") and line.endswith("|"):
+                    line = line[1:-1]
                 cells = [cell.strip() for cell in line.split("|")]
             else:
                 cells = [line]

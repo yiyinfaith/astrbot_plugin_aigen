@@ -174,6 +174,8 @@ def _cells(expression, node, media):
             label, suffix = "按次单价", "/次"
         elif key == "image_count":
             label, suffix = "图片生成单价", "/张"
+        elif key == "files":
+            label, suffix = "文件单价", "/份"
         else:
             raise ValueError("Cannot display an unknown billing unit")
         # A fixed base fee and u(requests) are distinct additive components.

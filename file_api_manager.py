@@ -10,7 +10,7 @@ import mimetypes
 import re
 import shutil
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
@@ -18,7 +18,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 import aiohttp
 from astrbot.api import logger
 
-from .billing import track
+from .billing import modality_tokens, track
 from .config_manager import media_attempts
 from .file_inputs import CollectedFile, guess_mime_type, sanitize_upload_name
 from .file_local_tools import FileLocalToolbox
@@ -226,8 +226,18 @@ class _UsageAccumulator:
             if isinstance(cached_det, dict):
                 if (v := _safe_nonneg_int(cached_det.get("image_tokens"))) is not None:
                     self.cached_image_tokens += v
-        elif (v := _safe_nonneg_int(usage.get("cachedContentTokenCount"))) is not None:
+        # Gemini reports cache hits and modalities outside the OpenAI-style details.
+        if (v := _safe_nonneg_int(usage.get("cachedContentTokenCount"))) is not None:
             self.cached_tokens += v
+        for attribute, field_name, modality in (
+            ("input_image_tokens", "promptTokensDetails", "IMAGE"),
+            ("input_audio_tokens", "promptTokensDetails", "AUDIO"),
+            ("output_image_tokens", "candidatesTokensDetails", "IMAGE"),
+            ("output_audio_tokens", "candidatesTokensDetails", "AUDIO"),
+            ("cached_image_tokens", "cacheTokensDetails", "IMAGE"),
+        ):
+            if (v := modality_tokens(usage.get(field_name), modality)) is not None:
+                setattr(self, attribute, getattr(self, attribute) + int(v))
         if (v := _safe_nonneg_int(usage.get("cache_creation_input_tokens"))) is not None:
             self.cache_creation_tokens += v
 
@@ -587,6 +597,7 @@ class FileApiManager(VideoApiManager):
         tool_calls_by_idx: dict[int, dict[str, Any]] = {}
         usage = None
         resp_id = ""
+        reasoning: list[str] = []
         for obj in chunks:
             resp_id = resp_id or str(obj.get("id") or "")
             if isinstance(obj.get("usage"), dict):
@@ -597,6 +608,8 @@ class FileApiManager(VideoApiManager):
                     continue
                 if isinstance(delta.get("content"), str):
                     text_parts.append(delta["content"])
+                if isinstance(delta.get("reasoning_content"), str):
+                    reasoning.append(delta["reasoning_content"])
                 if isinstance(delta.get("images"), list):
                     images.extend(delta["images"])
                 if isinstance(delta.get("files"), list):
@@ -620,6 +633,9 @@ class FileApiManager(VideoApiManager):
                     )
                     if tc.get("id"):
                         entry["id"] = tc["id"]
+                    if isinstance(tc.get("extra_content"), dict):
+                        # Gemini's thought signature must return with the call.
+                        entry["extra_content"] = tc["extra_content"]
                     fn = tc.get("function") or {}
                     name = str(fn.get("name") or "")
                     # Some relays repeat the whole name in every delta.
@@ -631,6 +647,8 @@ class FileApiManager(VideoApiManager):
             "role": "assistant",
             "content": "".join(text_parts),
         }
+        if any(reasoning):
+            message["reasoning_content"] = "".join(reasoning)
         if images:
             message["images"] = images
         if files:
@@ -913,8 +931,6 @@ class FileApiManager(VideoApiManager):
                     if isinstance(fdata, dict):
                         collect_file_dict(fdata)
         elif mode == "openai_response":
-            if isinstance(data.get("output_text"), str) and data["output_text"]:
-                text_chunks.append(data["output_text"])
             for item in data.get("output") or []:
                 if not isinstance(item, dict):
                     continue
@@ -932,6 +948,9 @@ class FileApiManager(VideoApiManager):
                         for ann in part.get("annotations") or []:
                             if isinstance(ann, dict):
                                 collect_file_dict(ann)
+            # The convenience field repeats the message text when both are present.
+            if not any(text_chunks) and isinstance(data.get("output_text"), str):
+                text_chunks.append(data["output_text"])
         else:
             # OpenAI Chat Completions (and custom_endpoint)
             for choice in data.get("choices") or []:
@@ -1005,12 +1024,14 @@ class FileApiManager(VideoApiManager):
         seen_urls: set[str] = set()
         downloaded_urls: set[str] = set()
         source_urls: dict[str, str] = {}
-        max_bytes =max(1, int(effective.get("max_file_size_mb", 20) or 20)) * 1024 * 1024
+        oversized: list[str] = []
+        max_bytes = max(1, int(effective.get("max_file_size_mb", 20) or 20)) * 1024 * 1024
 
         def unique_path(hint_name: str, mime: str, idx: int) -> Path:
             ext = _ext_from_mime(mime)
             base = sanitize_upload_name(hint_name, fallback=f"generated_{idx}{ext}")
-            if "." not in base:
+            # "v1.0 报告" or "下载 report.docx 文件" carry a dot but no usable suffix.
+            if not re.fullmatch(r"\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,8}", Path(base).suffix):
                 base += ext
             candidate = base
             counter = 2
@@ -1022,7 +1043,10 @@ class FileApiManager(VideoApiManager):
             return outputs_dir / candidate
 
         for idx, (hint_name, mime, raw) in enumerate(inline_items, 1):
-            if not raw or len(raw) > max_bytes:
+            if not raw:
+                continue
+            if len(raw) > max_bytes:
+                oversized.append(hint_name or f"第 {idx} 个文件")
                 continue
             final_mime = guess_mime_type(hint_name, raw, fallback=mime)
             path = unique_path(hint_name, final_mime, idx)
@@ -1044,7 +1068,11 @@ class FileApiManager(VideoApiManager):
                 continue
             raw, header_mime = downloaded
             url_name = unquote(Path(urlsplit(remote_url).path).name)
-            chosen_name = hint_name if "." in hint_name else (url_name or hint_name)
+            chosen_name = (
+                hint_name
+                if Path(hint_name).suffix.lower() in _DOWNLOADABLE_EXTS
+                else (url_name or hint_name)
+            )
             final_mime = guess_mime_type(chosen_name, raw, fallback=header_mime)
             path = unique_path(chosen_name, final_mime, idx)
             await asyncio.to_thread(path.write_bytes, raw)
@@ -1052,6 +1080,12 @@ class FileApiManager(VideoApiManager):
             downloaded_urls.add(remote_url)
             source_urls[path.name] = remote_url
 
+        if oversized:
+            cleaned_text = (
+                cleaned_text
+                + f"\n\n以下文件超过 {max_bytes // (1024 * 1024)}MB 上限，未能保存："
+                + "、".join(oversized)
+            ).strip()
         return (
             _without_links(cleaned_text, downloaded_urls),
             saved_paths,
@@ -1309,6 +1343,13 @@ class FileApiManager(VideoApiManager):
                     "role": "assistant",
                     "content": content if isinstance(content, str) else "",
                     "tool_calls": normalized_calls,
+                    # Thinking models (DeepSeek etc.) reject a tool turn without it.
+                    **(
+                        {"reasoning_content": msg["reasoning_content"]}
+                        if isinstance(msg.get("reasoning_content"), str)
+                        and msg["reasoning_content"]
+                        else {}
+                    ),
                 }
             )
             for tc in normalized_calls:

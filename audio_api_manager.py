@@ -62,6 +62,10 @@ class AudioApiManager(VideoApiManager):
         self.data_dir = Path(data_dir) / "audio"
         self._route_managers = {}
 
+    def _max_audio_bytes(self) -> int:
+        """Read the size limit once for both inline and downloaded audio."""
+        return max(1, int(self.config.get("max_audio_size_mb") or 50)) * 1024 * 1024
+
     def prepare(self, options: AudioOptions, audios: list[str]):
         """Validate the route and payload before submitting a chargeable request.
 
@@ -648,12 +652,7 @@ class AudioApiManager(VideoApiManager):
                     raw = bytearray()
                     async for chunk in response.content.iter_chunked(65536):
                         raw.extend(chunk)
-                        if (
-                            len(raw)
-                            > int(self.config.get("max_audio_size_mb", 50))
-                            * 1024
-                            * 1024
-                        ):
+                        if len(raw) > self._max_audio_bytes():
                             raise VideoError("音频输出超过下载大小上限。")
                     data = {"_raw": bytes(raw)}
             else:
@@ -883,11 +882,7 @@ class AudioApiManager(VideoApiManager):
                     else "mp3"
                 )
             )
-            if (
-                not raw
-                or len(raw)
-                > int(self.config.get("max_audio_size_mb", 50)) * 1024 * 1024
-            ):
+            if not raw or len(raw) > self._max_audio_bytes():
                 raise VideoError("音频输出为空或超过大小上限。")
             track(state="completed")
             await asyncio.to_thread(path.write_bytes, raw)
@@ -944,7 +939,7 @@ class AudioApiManager(VideoApiManager):
             raise VideoError("音频地址必须是有效 HTTP(S) URL。")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         path = self.data_dir / (uuid.uuid4().hex + ".part")
-        maximum = max(1, int(self.config.get("max_audio_size_mb") or 50)) * 1024 * 1024
+        maximum = self._max_audio_bytes()
         timeout = max(
             1,
             int(

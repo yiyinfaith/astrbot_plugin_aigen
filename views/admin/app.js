@@ -6,7 +6,7 @@ import {
   UiRing,
   UiToggle,
   pageTabs,
-} from "./components.js?v=1.5.6";
+} from "./components.js?v=1.5.7";
 
 const { createApp } = window.Vue;
 const payloadOf = (result) => (result?.status === "ok" && "data" in result ? result.data : result);

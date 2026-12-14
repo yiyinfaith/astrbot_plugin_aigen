@@ -7,7 +7,7 @@ import json
 import secrets
 import sqlite3
 from contextlib import closing
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from .billing import LIMIT, SCALE, BillingError, money, units
 

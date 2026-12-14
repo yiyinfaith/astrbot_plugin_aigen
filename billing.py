@@ -847,6 +847,21 @@ class BillingService:
         return expression, values, expected, dict(rule)
 
 
+def modality_tokens(details, modality: str):
+    """Sum one modality of Gemini's ``promptTokensDetails``-style lists, or None."""
+    if not isinstance(details, list):
+        return None
+    counts = [
+        item.get("tokenCount")
+        for item in details
+        if isinstance(item, dict)
+        and str(item.get("modality") or "").upper() == modality
+        and type(item.get("tokenCount")) in (int, float)
+        and 0 <= item["tokenCount"] <= 1e12
+    ]
+    return sum(counts) if counts else None
+
+
 class Usage:
     """Track one task's usage without mutable metrics shared across requests."""
 
@@ -935,14 +950,29 @@ class Usage:
                         "cached_tokens", usage.get("cachedContentTokenCount")
                     ),
                     "cc": usage.get("cache_creation_input_tokens"),
-                    "img": input_details.get("image_tokens"),
-                    "ai": input_details.get("audio_tokens"),
-                    "img_o": output_details.get("image_tokens"),
-                    "ao": output_details.get("audio_tokens"),
+                    "img": input_details.get(
+                        "image_tokens",
+                        modality_tokens(usage.get("promptTokensDetails"), "IMAGE"),
+                    ),
+                    "ai": input_details.get(
+                        "audio_tokens",
+                        modality_tokens(usage.get("promptTokensDetails"), "AUDIO"),
+                    ),
+                    "img_o": output_details.get(
+                        "image_tokens",
+                        modality_tokens(usage.get("candidatesTokensDetails"), "IMAGE"),
+                    ),
+                    "ao": output_details.get(
+                        "audio_tokens",
+                        modality_tokens(usage.get("candidatesTokensDetails"), "AUDIO"),
+                    ),
                 }
                 cached = input_details.get("cached_tokens_details") or {}
                 if isinstance(cached, dict):
-                    optional["img_cr"] = cached.get("image_tokens")
+                    optional["img_cr"] = cached.get(
+                        "image_tokens",
+                        modality_tokens(usage.get("cacheTokensDetails"), "IMAGE"),
+                    )
                 for name, value in optional.items():
                     if type(value) in (int, float) and 0 <= value <= 1e12:
                         self.values[name] = value
