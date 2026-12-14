@@ -1,70 +1,10 @@
 /*
- * AIGen management view: default lightweight style, matching the AstrBot WebUI.
- * Every rule is scoped to html:not(.liquid); when the optional liquid-glass
- * effect is enabled, liquid.css styles the page instead.
+ * AIGen management view, matching the AstrBot WebUI.
  */
 [v-cloak] {
   display: none;
 }
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-/* The liquid-glass switch looks the same in both modes so it stays usable. */
-.liquid-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  cursor: pointer;
-}
-.plain-switch {
-  appearance: none;
-  -webkit-appearance: none;
-  position: relative;
-  flex: 0 0 auto;
-  width: 36px;
-  height: 20px;
-  margin: 0;
-  border-radius: 999px;
-  background: #c4c9d0;
-  cursor: pointer;
-  transition: background 0.15s;
-}
-.plain-switch::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-  transition: transform 0.15s;
-}
-.plain-switch:checked {
-  background: #3c96ca;
-}
-.plain-switch:checked::after {
-  transform: translateX(16px);
-}
-.plain-switch:disabled {
-  opacity: 0.5;
-  cursor: progress;
-}
-.plain-switch:focus-visible {
-  outline: 2px solid #3c96ca;
-  outline-offset: 2px;
-}
-html:not(.liquid) {
+:root {
   --primary: #3c96ca;
   --primary-strong: #2f86bd;
   --primary-tonal: #e8f3fa;
@@ -90,7 +30,7 @@ html:not(.liquid) {
   color: var(--text);
   background: var(--bg);
 }
-html[data-theme="dark"]:not(.liquid) {
+html[data-theme="dark"] {
   --primary: #5ba4d4;
   --primary-strong: #84c9ea;
   --primary-tonal: #1a2e3d;
@@ -109,71 +49,67 @@ html[data-theme="dark"]:not(.liquid) {
   --focus: 0 0 0 3px rgba(91, 164, 212, 0.3);
   color-scheme: dark;
 }
-html:not(.liquid) body {
+body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
   font-size: 14px;
   line-height: 1.5;
 }
-html:not(.liquid) * {
+* {
   box-sizing: border-box;
 }
-html:not(.liquid) button,
-html:not(.liquid) input,
-html:not(.liquid) select,
-html:not(.liquid) textarea {
+button,
+input,
+select,
+textarea {
   font: inherit;
   color: inherit;
 }
-html:not(.liquid) button {
+button {
   cursor: pointer;
 }
-html:not(.liquid) button:disabled {
+button:disabled {
   cursor: not-allowed;
 }
-html:not(.liquid) h1,
-html:not(.liquid) h2,
-html:not(.liquid) h3,
-html:not(.liquid) h4 {
+h1,
+h2,
+h3,
+h4 {
   margin: 0;
   font-weight: 600;
 }
-html:not(.liquid) code,
-html:not(.liquid) textarea {
+code,
+textarea {
   font-family:
     "Cascadia Code", Consolas, ui-monospace, SFMono-Regular, Menlo, Monaco,
     "Roboto Mono", "Microsoft YaHei", monospace;
 }
-html:not(.liquid) code {
+code {
   font-size: 12px;
 }
-html:not(.liquid) :focus-visible {
+:focus-visible {
   outline: none;
   box-shadow: var(--focus);
 }
-html:not(.liquid) .wallpaper,
-html:not(.liquid) .glass-canvas {
-  display: none;
-}
-html:not(.liquid) .workspace {
+.workspace {
   max-width: 1280px;
   margin: 0 auto;
   padding: 24px 24px 48px;
 }
-html:not(.liquid) .masthead {
+.masthead {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
 }
-html:not(.liquid) .brand {
+.brand {
   display: flex;
   align-items: center;
   gap: 12px;
 }
-html:not(.liquid) .brand-orb {
+.brand-orb {
   width: 40px;
   height: 40px;
   border-radius: var(--radius);
@@ -185,55 +121,55 @@ html:not(.liquid) .brand-orb {
   font-weight: 700;
   font-size: 15px;
 }
-html:not(.liquid) h1 {
+h1 {
   font-size: 20px;
 }
-html:not(.liquid) h2 {
+h2 {
   font-size: 18px;
 }
-html:not(.liquid) h3 {
+h3 {
   font-size: 15px;
 }
-html:not(.liquid) h4 {
+h4 {
   font-size: 13px;
 }
-html:not(.liquid) .eyebrow {
+.eyebrow {
   margin: 0;
   font-size: 11px;
   letter-spacing: 0.08em;
   color: var(--muted);
 }
-html:not(.liquid) .header-actions {
+.header-actions {
   display: flex;
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
 }
-html:not(.liquid) .connection {
+.connection {
   font-size: 12px;
   color: var(--muted);
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
-html:not(.liquid) .connection::before {
+.connection::before {
   content: "";
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: var(--border-strong);
 }
-html:not(.liquid) .connection.online::before {
+.connection.online::before {
   background: var(--success);
 }
-html:not(.liquid) .page-tabs {
+.page-tabs {
   display: flex;
   gap: 4px;
   border-bottom: 1px solid var(--border);
   margin: 20px 0 20px;
   overflow-x: auto;
 }
-html:not(.liquid) .page-tabs button {
+.page-tabs button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -246,25 +182,25 @@ html:not(.liquid) .page-tabs button {
   font-weight: 500;
   white-space: nowrap;
 }
-html:not(.liquid) .page-tabs button svg {
+.page-tabs button svg {
   width: 16px;
   height: 16px;
   fill: currentColor;
 }
-html:not(.liquid) .page-tabs button:hover:not(:disabled) {
+.page-tabs button:hover:not(:disabled) {
   color: var(--primary);
 }
-html:not(.liquid) .page-tabs button.active {
+.page-tabs button.active {
   color: var(--primary);
   border-bottom-color: var(--primary);
 }
-html:not(.liquid) .metrics {
+.metrics {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 12px;
   margin-top: 20px;
 }
-html:not(.liquid) .metric {
+.metric {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -273,24 +209,24 @@ html:not(.liquid) .metric {
   flex-direction: column;
   gap: 2px;
 }
-html:not(.liquid) .metric > span {
+.metric > span {
   font-size: 12px;
   color: var(--muted);
 }
-html:not(.liquid) .metric strong {
+.metric strong {
   font-size: 24px;
   font-weight: 600;
 }
-html:not(.liquid) .metric em {
+.metric em {
   font-style: normal;
   font-size: 13px;
   color: var(--muted);
 }
-html:not(.liquid) .metric small {
+.metric small {
   font-size: 12px;
   color: var(--muted);
 }
-html:not(.liquid) .notice {
+.notice {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
@@ -301,33 +237,33 @@ html:not(.liquid) .notice {
   font-size: 13px;
   border: 1px solid transparent;
 }
-html:not(.liquid) .notice.error {
+.notice.error {
   background: var(--error-tonal);
   color: var(--error);
 }
-html:not(.liquid) .notice.success {
+.notice.success {
   background: var(--success-tonal);
   color: var(--success);
 }
-html:not(.liquid) .notice button {
+.notice button {
   border: 0;
   background: transparent;
   font-size: 18px;
   line-height: 1;
   padding: 0 4px;
 }
-html:not(.liquid) .initial-loading {
+.initial-loading {
   text-align: center;
   padding: 64px 16px;
 }
-html:not(.liquid) .initial-loading h2 {
+.initial-loading h2 {
   margin: 16px 0 6px;
 }
-html:not(.liquid) .initial-loading p {
+.initial-loading p {
   color: var(--muted);
   margin: 0;
 }
-html:not(.liquid) .spinner {
+.spinner {
   display: inline-block;
   width: 28px;
   height: 28px;
@@ -341,7 +277,7 @@ html:not(.liquid) .spinner {
     transform: rotate(360deg);
   }
 }
-html:not(.liquid) .section-heading {
+.section-heading {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
@@ -349,24 +285,24 @@ html:not(.liquid) .section-heading {
   margin-bottom: 16px;
   flex-wrap: wrap;
 }
-html:not(.liquid) .section-heading p:not(.eyebrow) {
+.section-heading p:not(.eyebrow) {
   margin: 4px 0 0;
   color: var(--muted);
   font-size: 13px;
 }
-html:not(.liquid) .panel {
+.panel {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
 }
-html:not(.liquid) .panel-title {
+.panel-title {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 12px;
 }
-html:not(.liquid) .pricing-layout {
+.pricing-layout {
   display: grid;
   grid-template-columns: minmax(200px, 0.7fr) minmax(320px, 1.2fr) minmax(
       300px,
@@ -375,23 +311,23 @@ html:not(.liquid) .pricing-layout {
   gap: 16px;
   align-items: start;
 }
-html:not(.liquid) .model-list,
-html:not(.liquid) .editor-panel,
-html:not(.liquid) .preview-panel,
-html:not(.liquid) .table-panel,
-html:not(.liquid) .redemption-panel {
+.model-list,
+.editor-panel,
+.preview-panel,
+.table-panel,
+.redemption-panel {
   padding: 16px;
 }
-html:not(.liquid) .model-list {
+.model-list {
   max-height: 680px;
   overflow: auto;
 }
-html:not(.liquid) .list-label {
+.list-label {
   font-size: 12px;
   color: var(--muted);
   margin: 12px 4px 6px;
 }
-html:not(.liquid) .model-row {
+.model-row {
   display: flex;
   width: 100%;
   align-items: center;
@@ -406,26 +342,26 @@ html:not(.liquid) .model-row {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
-html:not(.liquid) .model-row:hover:not(:disabled) {
+.model-row:hover:not(:disabled) {
   background: var(--surface-muted);
 }
-html:not(.liquid) .model-row.selected {
+.model-row.selected {
   background: var(--primary-tonal);
   color: var(--primary);
   font-weight: 500;
 }
-html:not(.liquid) .valid-dot,
-html:not(.liquid) .invalid-dot {
+.valid-dot,
+.invalid-dot {
   flex: 0 0 8px;
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: var(--success);
 }
-html:not(.liquid) .invalid-dot {
+.invalid-dot {
   background: var(--error);
 }
-html:not(.liquid) .field {
+.field {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -433,12 +369,12 @@ html:not(.liquid) .field {
   font-size: 13px;
   font-weight: 500;
 }
-html:not(.liquid) .field input,
-html:not(.liquid) .field textarea,
-html:not(.liquid) .field select,
-html:not(.liquid) .search-field,
-html:not(.liquid) .generated-codes,
-html:not(.liquid) .page-size-control select {
+.field input,
+.field textarea,
+.field select,
+.search-field,
+.generated-codes,
+.page-size-control select {
   width: 100%;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
@@ -447,85 +383,85 @@ html:not(.liquid) .page-size-control select {
   font-weight: 400;
   font-size: 14px;
 }
-html:not(.liquid) .field input:focus,
-html:not(.liquid) .field textarea:focus,
-html:not(.liquid) .field select:focus,
-html:not(.liquid) .generated-codes:focus,
-html:not(.liquid) .page-size-control select:focus {
+.field input:focus,
+.field textarea:focus,
+.field select:focus,
+.generated-codes:focus,
+.page-size-control select:focus {
   outline: none;
   border-color: var(--primary);
   box-shadow: var(--focus);
 }
-html:not(.liquid) .field textarea,
-html:not(.liquid) .generated-codes {
+.field textarea,
+.generated-codes {
   line-height: 1.6;
   resize: vertical;
 }
-html:not(.liquid) .field input:disabled,
-html:not(.liquid) .field textarea:disabled,
-html:not(.liquid) .field select:disabled {
+.field input:disabled,
+.field textarea:disabled,
+.field select:disabled {
   opacity: 0.6;
 }
-html:not(.liquid) .field-grid {
+.field-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
 }
-html:not(.liquid) .search-field {
+.search-field {
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 6px 10px;
   min-width: 0;
 }
-html:not(.liquid) .search-field:focus-within {
+.search-field:focus-within {
   border-color: var(--primary);
   box-shadow: var(--focus);
 }
-html:not(.liquid) .search-field > span {
+.search-field > span {
   color: var(--muted);
   font-size: 16px;
   line-height: 1;
 }
-html:not(.liquid) .search-field input {
+.search-field input {
   border: 0;
   outline: none;
   background: transparent;
   width: 100%;
   font-size: 13px;
 }
-html:not(.liquid) .expression-note,
-html:not(.liquid) .muted {
+.expression-note,
+.muted {
   font-size: 12px;
   color: var(--muted);
   line-height: 1.6;
 }
-html:not(.liquid) .capability-editor {
+.capability-editor {
   margin-top: 16px;
   padding-top: 12px;
   border-top: 1px solid var(--border);
 }
-html:not(.liquid) .capability-editor .field {
+.capability-editor .field {
   margin: 8px 0;
 }
-html:not(.liquid) .example-chips {
+.example-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin: 16px 0 4px;
 }
-html:not(.liquid) .example-chips button {
+.example-chips button {
   border: 1px solid var(--border-strong);
   border-radius: 999px;
   background: var(--surface);
   padding: 3px 10px;
   font-size: 12px;
 }
-html:not(.liquid) .example-chips button:hover:not(:disabled) {
+.example-chips button:hover:not(:disabled) {
   border-color: var(--primary);
   color: var(--primary);
 }
-html:not(.liquid) .editor-footer {
+.editor-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -533,16 +469,16 @@ html:not(.liquid) .editor-footer {
   margin-top: 20px;
   flex-wrap: wrap;
 }
-html:not(.liquid) .editor-footer > span {
+.editor-footer > span {
   font-size: 12px;
   color: var(--muted);
 }
-html:not(.liquid) .validation-error {
+.validation-error {
   color: var(--error);
   font-size: 13px;
   line-height: 1.6;
 }
-html:not(.liquid) .preview-model {
+.preview-model {
   font-family:
     "Cascadia Code", Consolas, ui-monospace, SFMono-Regular, Menlo, Monaco,
     "Roboto Mono", "Microsoft YaHei", monospace;
@@ -550,7 +486,7 @@ html:not(.liquid) .preview-model {
   margin: 0 0 6px;
   overflow-wrap: anywhere;
 }
-html:not(.liquid) .preview-invalid {
+.preview-invalid {
   margin-top: 16px;
   padding: 10px 12px;
   border-radius: var(--radius);
@@ -558,16 +494,16 @@ html:not(.liquid) .preview-invalid {
   color: var(--error);
   font-size: 13px;
 }
-html:not(.liquid) .pricing-breakdown {
+.pricing-breakdown {
   overflow-x: auto;
   margin-top: 12px;
 }
-html:not(.liquid) .price-footnote {
+.price-footnote {
   font-size: 12px;
   color: var(--muted);
   margin: 6px 0 0;
 }
-html:not(.liquid) .badge {
+.badge {
   display: inline-block;
   white-space: nowrap;
   padding: 2px 8px;
@@ -578,20 +514,20 @@ html:not(.liquid) .badge {
   color: var(--muted);
   border: 1px solid var(--border);
 }
-html:not(.liquid) .badge.green {
+.badge.green {
   background: var(--success-tonal);
   color: var(--success);
   border-color: transparent;
 }
-html:not(.liquid) .badge.red {
+.badge.red {
   background: var(--error-tonal);
   color: var(--error);
   border-color: transparent;
 }
-html:not(.liquid) .glass-button {
+.ui-button {
   display: inline-flex;
 }
-html:not(.liquid) .glass-button button {
+.ui-button button {
   min-height: 36px;
   padding: 0 16px;
   border: 0;
@@ -602,30 +538,30 @@ html:not(.liquid) .glass-button button {
   white-space: nowrap;
   transition: background 0.15s;
 }
-html:not(.liquid) .glass-button button:hover:not(:disabled) {
+.ui-button button:hover:not(:disabled) {
   background: var(--primary-strong);
 }
-html:not(.liquid) .glass-button.danger button {
+.ui-button.danger button {
   background: var(--error);
   color: #ffffff;
 }
-html:not(.liquid) .glass-button.variant-text button {
+.ui-button.variant-text button {
   background: transparent;
   color: var(--primary);
 }
-html:not(.liquid) .glass-button.variant-text button:hover:not(:disabled) {
+.ui-button.variant-text button:hover:not(:disabled) {
   background: var(--primary-tonal);
 }
-html:not(.liquid) .glass-button.refresh-glass button {
+.ui-button.refresh-button button {
   background: var(--primary-tonal);
   color: var(--primary);
 }
-html:not(.liquid) .glass-button button:disabled {
+.ui-button button:disabled {
   opacity: 0.5;
 }
-html:not(.liquid) .row-action,
-html:not(.liquid) .pagination button,
-html:not(.liquid) .selection-bar button:not(.text-danger) {
+.row-action,
+.pagination button,
+.selection-bar button:not(.text-danger) {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--surface);
@@ -633,18 +569,18 @@ html:not(.liquid) .selection-bar button:not(.text-danger) {
   padding: 4px 12px;
   font-size: 13px;
 }
-html:not(.liquid) .row-action:hover:not(:disabled),
-html:not(.liquid) .pagination button:hover:not(:disabled),
-html:not(.liquid) .selection-bar button:not(.text-danger):hover:not(:disabled) {
+.row-action:hover:not(:disabled),
+.pagination button:hover:not(:disabled),
+.selection-bar button:not(.text-danger):hover:not(:disabled) {
   border-color: var(--primary);
   background: var(--primary-tonal);
 }
-html:not(.liquid) .row-action:disabled,
-html:not(.liquid) .pagination button:disabled,
-html:not(.liquid) .selection-bar button:disabled {
+.row-action:disabled,
+.pagination button:disabled,
+.selection-bar button:disabled {
   opacity: 0.5;
 }
-html:not(.liquid) .text-danger {
+.text-danger {
   border: 0;
   background: transparent;
   color: var(--error);
@@ -652,10 +588,10 @@ html:not(.liquid) .text-danger {
   padding: 4px 8px;
   border-radius: var(--radius);
 }
-html:not(.liquid) .text-danger:hover:not(:disabled) {
+.text-danger:hover:not(:disabled) {
   background: var(--error-tonal);
 }
-html:not(.liquid) .icon-button {
+.icon-button {
   border: 0;
   background: transparent;
   font-size: 20px;
@@ -665,16 +601,17 @@ html:not(.liquid) .icon-button {
   border-radius: 50%;
   color: var(--muted);
 }
-html:not(.liquid) .icon-button:hover:not(:disabled) {
+.icon-button:hover:not(:disabled) {
   background: var(--surface-muted);
 }
-html:not(.liquid) .glass-segments .nav-overlays {
+.ui-segments {
   display: inline-flex;
+  align-self: flex-start;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   overflow: hidden;
 }
-html:not(.liquid) .glass-segments button {
+.ui-segments button {
   border: 0;
   border-right: 1px solid var(--border-strong);
   background: var(--surface);
@@ -683,22 +620,22 @@ html:not(.liquid) .glass-segments button {
   font-size: 13px;
   white-space: nowrap;
 }
-html:not(.liquid) .glass-segments button:last-child {
+.ui-segments button:last-child {
   border-right: 0;
 }
-html:not(.liquid) .glass-segments button.active {
+.ui-segments button.active {
   background: var(--primary-tonal);
   color: var(--primary);
   font-weight: 500;
 }
-html:not(.liquid) .glass-segments button:hover:not(:disabled):not(.active) {
+.ui-segments button:hover:not(:disabled):not(.active) {
   background: var(--surface-muted);
 }
-html:not(.liquid) .glass-toggle {
+.ui-toggle {
   display: inline-flex;
   align-items: center;
 }
-html:not(.liquid) .glass-toggle input {
+.ui-toggle input {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
@@ -710,7 +647,7 @@ html:not(.liquid) .glass-toggle input {
   cursor: pointer;
   transition: background 0.15s;
 }
-html:not(.liquid) .glass-toggle input::after {
+.ui-toggle input::after {
   content: "";
   position: absolute;
   top: 2px;
@@ -722,40 +659,40 @@ html:not(.liquid) .glass-toggle input::after {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
   transition: transform 0.15s;
 }
-html:not(.liquid) .glass-toggle input:checked {
+.ui-toggle input:checked {
   background: var(--primary);
 }
-html:not(.liquid) .glass-toggle input:checked::after {
+.ui-toggle input:checked::after {
   transform: translateX(16px);
 }
-html:not(.liquid) .glass-toggle input:disabled {
+.ui-toggle input:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
-html:not(.liquid) .glass-slider input {
+.ui-slider input {
   width: 100%;
   accent-color: var(--primary);
 }
-html:not(.liquid) .cards-summary {
+.cards-summary {
   display: grid;
   grid-template-columns: 220px 1fr;
   gap: 16px;
   margin-bottom: 16px;
 }
-html:not(.liquid) .redemption-panel {
+.redemption-panel {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 12px;
 }
-html:not(.liquid) .ring-heading {
+.ring-heading {
   text-align: center;
 }
-html:not(.liquid) .ring-heading small {
+.ring-heading small {
   color: var(--muted);
   font-size: 12px;
 }
-html:not(.liquid) .glass-ring {
+.ui-ring {
   --ring-size: 120px;
   width: var(--ring-size);
   height: var(--ring-size);
@@ -769,25 +706,25 @@ html:not(.liquid) .glass-ring {
   justify-content: center;
   position: relative;
 }
-html:not(.liquid) .glass-ring::before {
+.ui-ring::before {
   content: "";
   position: absolute;
   inset: 12px;
   border-radius: 50%;
   background: var(--surface);
 }
-html:not(.liquid) .glass-ring strong {
+.ui-ring strong {
   position: relative;
   font-size: 22px;
   font-weight: 600;
 }
-html:not(.liquid) .denominations {
+.denominations {
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
   align-content: flex-start;
 }
-html:not(.liquid) .denomination {
+.denomination {
   flex: 0 0 150px;
   display: flex;
   flex-direction: column;
@@ -798,23 +735,23 @@ html:not(.liquid) .denomination {
   border: 1px solid var(--border);
   border-radius: var(--radius);
 }
-html:not(.liquid) .denomination:hover {
+.denomination:hover {
   border-color: var(--primary);
 }
-html:not(.liquid) .denomination.selected {
+.denomination.selected {
   border-color: var(--primary);
   background: var(--primary-tonal);
 }
-html:not(.liquid) .denomination span,
-html:not(.liquid) .denomination small {
+.denomination span,
+.denomination small {
   font-size: 12px;
   color: var(--muted);
 }
-html:not(.liquid) .denomination strong {
+.denomination strong {
   font-size: 22px;
   font-weight: 600;
 }
-html:not(.liquid) .table-toolbar {
+.table-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -822,10 +759,10 @@ html:not(.liquid) .table-toolbar {
   flex-wrap: wrap;
   margin-bottom: 12px;
 }
-html:not(.liquid) .table-toolbar .search-field {
+.table-toolbar .search-field {
   width: 260px;
 }
-html:not(.liquid) .selection-bar {
+.selection-bar {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -834,22 +771,22 @@ html:not(.liquid) .selection-bar {
   color: var(--muted);
   margin-bottom: 8px;
 }
-html:not(.liquid) .selection-bar label {
+.selection-bar label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
-html:not(.liquid) .table-scroll {
+.table-scroll {
   overflow-x: auto;
   max-height: 640px;
 }
-html:not(.liquid) table {
+table {
   width: 100%;
   border-collapse: collapse;
   font-size: 13px;
   text-align: left;
 }
-html:not(.liquid) th {
+th {
   font-size: 12px;
   font-weight: 600;
   color: var(--muted);
@@ -860,46 +797,46 @@ html:not(.liquid) th {
   position: sticky;
   top: 0;
 }
-html:not(.liquid) td {
+td {
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
   white-space: nowrap;
 }
-html:not(.liquid) tbody tr:hover td {
+tbody tr:hover td {
   background: var(--surface-muted);
 }
-html:not(.liquid) tr:last-child td {
+tr:last-child td {
   border-bottom: 0;
 }
-html:not(.liquid) .price-table th {
+.price-table th {
   position: static;
 }
-html:not(.liquid) .block {
+.block {
   display: block;
   color: var(--muted);
   font-size: 12px;
   margin-top: 2px;
 }
-html:not(.liquid) .note {
+.note {
   white-space: normal;
   min-width: 180px;
   max-width: 440px;
   overflow-wrap: anywhere;
 }
-html:not(.liquid) .amount {
+.amount {
   font-weight: 600;
 }
-html:not(.liquid) .amount.negative {
+.amount.negative {
   color: var(--error);
 }
-html:not(.liquid) .empty {
+.empty {
   text-align: center;
   color: var(--muted);
   padding: 24px 8px;
   margin: 0;
 }
-html:not(.liquid) .pagination {
+.pagination {
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -909,20 +846,20 @@ html:not(.liquid) .pagination {
   color: var(--muted);
   flex-wrap: wrap;
 }
-html:not(.liquid) .pagination > span:first-child {
+.pagination > span:first-child {
   margin-right: auto;
 }
-html:not(.liquid) .page-size-control {
+.page-size-control {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
-html:not(.liquid) .page-size-control select {
+.page-size-control select {
   width: auto;
   padding: 4px 8px;
   font-size: 13px;
 }
-html:not(.liquid) .balance-filter {
+.balance-filter {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -933,15 +870,15 @@ html:not(.liquid) .balance-filter {
   background: var(--surface-muted);
   border: 1px solid var(--border);
 }
-html:not(.liquid) .balance-filter strong {
+.balance-filter strong {
   display: block;
   font-size: 13px;
 }
-html:not(.liquid) .balance-filter small {
+.balance-filter small {
   font-size: 12px;
   color: var(--muted);
 }
-html:not(.liquid) .modal-backdrop {
+.modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 50;
@@ -951,88 +888,88 @@ html:not(.liquid) .modal-backdrop {
   padding: 16px;
   background: rgba(0, 0, 0, 0.45);
 }
-html:not(.liquid) .modal-panel {
+.modal-panel {
   width: min(560px, 100%);
   max-height: calc(100vh - 32px);
   overflow: auto;
   padding: 20px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
 }
-html:not(.liquid) .modal-panel > .glass-button {
+.modal-panel > .ui-button {
   margin-top: 8px;
 }
-html:not(.liquid) .user-picker {
+.user-picker {
   gap: 8px;
 }
-html:not(.liquid) .user-picker .row-action {
+.user-picker .row-action {
   align-self: flex-start;
 }
-html:not(.liquid) .balance-current,
-html:not(.liquid) .balance-preview {
+.balance-current,
+.balance-preview {
   font-size: 13px;
   color: var(--muted);
   margin: 8px 0;
 }
-html:not(.liquid) .balance-current strong,
-html:not(.liquid) .balance-preview strong {
+.balance-current strong,
+.balance-preview strong {
   color: var(--text);
   font-size: 16px;
 }
-html:not(.liquid) .balance-modes {
+.balance-modes {
   gap: 8px;
 }
-html:not(.liquid) .generated-codes {
+.generated-codes {
   min-height: 180px;
   margin: 8px 0 12px;
 }
-html:not(.liquid) .confirmation-copy {
+.confirmation-copy {
   margin: 0 0 20px;
   line-height: 1.7;
 }
-html:not(.liquid) .confirmation-actions {
+.confirmation-actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
 }
 @media (max-width: 1080px) {
-  html:not(.liquid) .pricing-layout {
+  .pricing-layout {
     grid-template-columns: 200px minmax(280px, 1fr);
   }
-  html:not(.liquid) .preview-panel {
+  .preview-panel {
     grid-column: 1 / -1;
   }
 }
 @media (max-width: 680px) {
-  html:not(.liquid) .workspace {
+  .workspace {
     padding: 16px 12px 32px;
   }
-  html:not(.liquid) .metrics {
+  .metrics {
     grid-template-columns: 1fr;
   }
-  html:not(.liquid) .pricing-layout,
-  html:not(.liquid) .cards-summary,
-  html:not(.liquid) .field-grid {
+  .pricing-layout,
+  .cards-summary,
+  .field-grid {
     grid-template-columns: 1fr;
   }
-  html:not(.liquid) .preview-panel {
+  .preview-panel {
     grid-column: auto;
   }
-  html:not(.liquid) .model-list {
+  .model-list {
     max-height: 240px;
   }
-  html:not(.liquid) .table-toolbar .search-field {
+  .table-toolbar .search-field {
     width: 100%;
   }
-  html:not(.liquid) .denomination {
+  .denomination {
     flex-basis: calc(50% - 6px);
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  html:not(.liquid) .spinner {
+  .spinner {
     animation-duration: 2s;
   }
-  html:not(.liquid) .glass-toggle input,
-  html:not(.liquid) .glass-toggle input::after {
+  .ui-toggle input,
+  .ui-toggle input::after {
     transition: none;
   }
 }
