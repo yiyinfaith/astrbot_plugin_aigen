@@ -18,7 +18,7 @@ import aiohttp
 from astrbot.api import logger
 from PIL import Image
 
-from .api_manager import ApiManager
+from .api_manager import ApiManager, _image_url_expiry as _url_expiry
 from .billing import track
 from .config_manager import media_attempts
 from .generation_capabilities import prune_template_parameters, validate_options
@@ -136,62 +136,6 @@ def json_path(value, path: str):
         else:
             return None
     return value
-
-
-def _url_expiry(data: dict, url: str) -> str:
-    """Extract an upstream expiry hint without inventing a TTL.
-
-    AutoDL-compatible endpoints do not share one response schema.  Keep the
-    value as returned when it is textual; convert Unix timestamps to an
-    unambiguous UTC ISO value.  Signed URLs without an explicit expiry remain
-    unknown and are reported as such by the sender.
-    """
-    if not isinstance(data, dict):
-        data = {}
-    keys = (
-        "expires_at",
-        "expire_at",
-        "expiration_time",
-        "expiration",
-        "expires",
-        "expire_time",
-        "expiry",
-    )
-
-    def find(value):
-        if isinstance(value, dict):
-            for key in keys:
-                if value.get(key) not in (None, ""):
-                    return value[key]
-            for child in value.values():
-                found = find(child)
-                if found not in (None, ""):
-                    return found
-        elif isinstance(value, list):
-            for child in value:
-                found = find(child)
-                if found not in (None, ""):
-                    return found
-        return None
-
-    value = find(data)
-    if value in (None, "") and url:
-        query = urlsplit(url).query
-        for part in query.split("&"):
-            name, _, item = part.partition("=")
-            if name.lower() in {"expires", "expire", "expires_at", "expire_at"}:
-                value = item
-                break
-    if value in (None, ""):
-        return ""
-    if isinstance(value, (int, float)) or str(value).isdigit():
-        number = float(value)
-        if number >= 1_000_000_000:
-            try:
-                return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(number))
-            except (OverflowError, OSError, ValueError):
-                return str(value)
-    return str(value)
 
 
 def endpoint(base: str, path: str) -> str:
@@ -1184,7 +1128,8 @@ class VideoApiManager(ApiManager):
             images,
             audios or [],
             videos or [],
-            (options.duration if options else duration),
+            # The merged settings decide: /设置 may override an inline --duration.
+            (options.overrides().get("duration", 0) if options else duration),
         )
 
     async def _save_job_record(self, job: Path, info: dict) -> bool:

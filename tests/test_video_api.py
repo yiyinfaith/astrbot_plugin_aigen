@@ -460,8 +460,9 @@ class VideoLifecycleTest(unittest.IsolatedAsyncioTestCase):
             "2027-01-15 08:00:00 UTC",
         )
         self.assertEqual(
+            # Below a real timestamp this is a lifetime, not a date.
             module._url_expiry({}, "https://media.test/result.mp4?expires=123"),
-            "123",
+            "",
         )
         self.assertEqual(module._url_expiry({}, "https://media.test/result.mp4"), "")
 

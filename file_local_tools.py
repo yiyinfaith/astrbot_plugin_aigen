@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
-import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +14,6 @@ from typing import Any
 from astrbot.api import logger
 
 from .file_inputs import CollectedFile, sanitize_upload_name
-from .office_engine.constants import OfficeType
 from .office_engine.domain.document.contracts import (
     AddBlocksRequest,
     CreateDocumentRequest,
@@ -148,6 +145,19 @@ def _unique_output_path(directory: Path, filename: str) -> Path:
         if not candidate.exists():
             return candidate
         counter += 1
+
+
+def _read_text(path: Path) -> str:
+    """Decode text the way Chinese Windows writes it: UTF-8, UTF-16 with BOM, or GBK."""
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
 
 
 def _safe_child(base: Path, filename: str) -> Path:
@@ -773,7 +783,7 @@ class FileLocalToolbox:
     def _read_file_sync(self, path: Path, max_chars: int) -> str:
         suffix = path.suffix.lower()
         if suffix in TEXT_SUFFIXES:
-            raw = path.read_text("utf-8", errors="replace")
+            raw = _read_text(path)
             return raw[:max_chars] + ("\n...[已截断]" if len(raw) > max_chars else "")
         if suffix == ".docx":
             from docx import Document
@@ -1235,23 +1245,28 @@ class FileLocalToolbox:
         from pptx.util import Inches
 
         prs = Presentation()
-        prs.slide_width = Inches(13.333)
-        prs.slide_height = Inches(7.5)
         blank = prs.slide_layouts[6]
         doc = fitz.open(str(pdf_path))
         try:
+            # Slides take the first page's proportions, so portrait pages stay undistorted.
+            first = doc[0].rect
+            longest = max(first.width, first.height) or 1
+            prs.slide_width = Inches(13.333 * first.width / longest)
+            prs.slide_height = Inches(13.333 * first.height / longest)
             for idx, page in enumerate(doc[:50]):
                 pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
                 tmp_png = self.task_dir / f"_pdf_slide_{idx}.png"
                 try:
                     pix.save(str(tmp_png))
                     slide = prs.slides.add_slide(blank)
+                    scale = min(prs.slide_width / pix.width, prs.slide_height / pix.height)
+                    width, height = int(pix.width * scale), int(pix.height * scale)
                     slide.shapes.add_picture(
                         str(tmp_png),
-                        Inches(0),
-                        Inches(0),
-                        width=prs.slide_width,
-                        height=prs.slide_height,
+                        (prs.slide_width - width) // 2,
+                        (prs.slide_height - height) // 2,
+                        width=width,
+                        height=height,
                     )
                 finally:
                     tmp_png.unlink(missing_ok=True)

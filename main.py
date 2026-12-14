@@ -58,7 +58,6 @@ from .finance_store import FinanceStore
 from .finance_web import FinanceWebUI
 from .generation_capabilities import (
     AUDIO,
-    FILE,
     IMAGE,
     apply_menu_selection,
     build_menu,
@@ -2134,7 +2133,9 @@ class ImageGeneratorPlugin(Star):
             effective = prepared[1].config if prepared else {}
             if prepared:
                 parameters = video_params(
-                    "", effective, options.duration if options else duration
+                    "",
+                    effective,
+                    options.overrides().get("duration", 0) if options else duration,
                 )
                 effective = {
                     **effective,
@@ -2951,7 +2952,11 @@ class ImageGeneratorPlugin(Star):
             if split_count:
                 self._set_completed_media_units(event, completed)
         if result:
-            yield "\n".join(part.text for part in result if isinstance(part, Plain))
+            text = "\n".join(part.text for part in result if isinstance(part, Plain))
+            if split_count and completed and calls > 1:
+                # Without this the model only sees a failure and draws them all again.
+                text = f"本次共请求 {calls} 张，已完成 {completed} 张（勿重复生成）。\n{text}"
+            yield text
         else:
             yield '{"status":"completed","media_type":"image","delivery":"sent"}'
 

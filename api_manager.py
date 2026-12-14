@@ -100,7 +100,9 @@ def _image_url_expiry(data: dict | None, url: str = "") -> str:
 
     value = find(data or {})
     if value in (None, "") and url:
-        query = parse_qs(urlparse(url).query)
+        query = {
+            name.lower(): items for name, items in parse_qs(urlparse(url).query).items()
+        }
         for name in ("expires", "expire", "expires_at", "expire_at"):
             if query.get(name):
                 value = query[name][0]
@@ -108,13 +110,27 @@ def _image_url_expiry(data: dict | None, url: str = "") -> str:
     if value in (None, ""):
         return ""
     if isinstance(value, (int, float)) or str(value).isdigit():
+        number = float(value)
+        if number >= 100_000_000_000:
+            number /= 1000  # Millisecond timestamps.
+        # Smaller numbers are lifetimes ("expires=3600"), not points in time.
+        if number < 1_000_000_000:
+            return ""
         try:
-            return datetime.fromtimestamp(float(value), tz=timezone.utc).strftime(
+            return datetime.fromtimestamp(number, tz=timezone.utc).strftime(
                 "%Y-%m-%d %H:%M:%S UTC"
             )
         except (OverflowError, OSError, ValueError):
-            pass
+            return ""
     return str(value)
+
+
+def _markdown_target(value: str) -> str:
+    """Return the link of ``![alt](link "title")`` without its optional title."""
+    target = value.strip()
+    if target.startswith("<") and ">" in target:
+        return target[1 : target.index(">")].strip()
+    return re.sub(r"""\s+(?:"[^"]*"|'[^']*')$""", "", target)
 
 
 class ApiManager:
@@ -473,7 +489,7 @@ class ApiManager:
                 # 匹配 ![description](http...)
                 md_match = re.search(r"!\[.*?\]\((.*?)\)", content, re.DOTALL)
                 if md_match:
-                    url_part = md_match.group(1).strip()
+                    url_part = _markdown_target(md_match.group(1))
                     # 去除可能存在的 <> 包裹 (e.g. ![img](<url>))
                     url_part = url_part.lstrip("<").rstrip(">")
                     # [Fix] 清理 URL
@@ -606,7 +622,7 @@ class ApiManager:
                 matches = re.findall(r"!\[[^\]]*\]\(([^\n]+?)\)", content)
                 if matches:
                     for match in matches:
-                        add(match.strip().strip("<>"))
+                        add(_markdown_target(match))
                 else:
                     for match in re.findall(
                         r"data:image/[\w.+-]+;base64,[A-Za-z0-9+/=]+", content
@@ -1934,23 +1950,19 @@ class ApiManager:
                     )
                     await asyncio.sleep(min(2 * attempt, 5))
         else:
-            proxy_candidates = [proxy]
-            for proxy_index, current_proxy in enumerate(proxy_candidates, 1):
-                route_name = "proxy" if current_proxy else "direct"
-                for attempt in range(1, attempts + 1):
-                    _, data, error_text = await _download_once(
-                        current_proxy, route_name
+            route_name = "proxy" if proxy else "direct"
+            for attempt in range(1, attempts + 1):
+                _, data, error_text = await _download_once(proxy, route_name)
+                if data:
+                    return ImageResult(
+                        data,
+                        img_url,
+                        url_expires_at or _image_url_expiry({}, img_url),
                     )
-                    if data:
-                        return ImageResult(
-                            data,
-                            img_url,
-                            url_expires_at or _image_url_expiry({}, img_url),
-                        )
-                    last_error = error_text
+                last_error = error_text
 
-                    if attempt < attempts:
-                        await asyncio.sleep(min(2 * attempt, 5))
+                if attempt < attempts:
+                    await asyncio.sleep(min(2 * attempt, 5))
 
         logger.error(f"结果图下载失败: {safe_log_url} | {last_error}")
         raise ImageDownloadError(
