@@ -1,15 +1,12 @@
 import {
-  GlassNav,
-  GlassSegments,
-  GlassButton,
-  GlassSlider,
-  GlassDialog,
-  GlassRing,
-  GlassToggle,
-  GlassOrb,
+  UiSegments,
+  UiButton,
+  UiSlider,
+  UiDialog,
+  UiRing,
+  UiToggle,
   pageTabs,
-  setLiquidGlass,
-} from "./glass.js?v=1.5.4";
+} from "./components.js?v=1.5.6";
 
 const { createApp } = window.Vue;
 const payloadOf = (result) => (result?.status === "ok" && "data" in result ? result.data : result);
@@ -49,14 +46,12 @@ const balanceMoney = (value) => {
 
 const app = createApp({
   components: {
-    GlassNav,
-    GlassSegments,
-    GlassButton,
-    GlassSlider,
-    GlassDialog,
-    GlassRing,
-    GlassToggle,
-    GlassOrb,
+    UiSegments,
+    UiButton,
+    UiSlider,
+    UiDialog,
+    UiRing,
+    UiToggle,
   },
   data() {
     return {
@@ -68,8 +63,6 @@ const app = createApp({
       notice: "",
       tab: 0,
       pageTabs,
-      liquidGlass: false,
-      switchingGlass: false,
       overview: { models: 0, users: 0, categories: [], charged: "0", running: 0 },
       priceRows: [],
       priceRevision: 0,
@@ -246,45 +239,10 @@ const app = createApp({
         this.offContext = bridge.onContext?.(applyTheme);
         await this.loadAll();
         this.loaded = true;
-        this.applySavedGlass();
       } catch (error) {
         this.error = error.message || String(error);
       } finally {
         this.loading = false;
-      }
-    },
-    async applySavedGlass() {
-      // Display preference only; failures keep the lightweight style.
-      try {
-        const settings = await this.get("ui-settings");
-        if (settings?.liquid_glass) {
-          this.switchingGlass = true;
-          await setLiquidGlass(true);
-          this.liquidGlass = true;
-        }
-      } catch (error) {
-        await setLiquidGlass(false).catch(() => {});
-        this.liquidGlass = false;
-      } finally {
-        this.switchingGlass = false;
-      }
-    },
-    async toggleLiquidGlass(value) {
-      if (this.switchingGlass || value === this.liquidGlass) return;
-      const previous = this.liquidGlass;
-      this.switchingGlass = true;
-      this.liquidGlass = value;
-      this.error = "";
-      try {
-        await setLiquidGlass(value);
-        await this.post("ui-settings", { liquid_glass: value });
-        this.showNotice(value ? "已开启液态玻璃效果。" : "已切换为简洁样式。");
-      } catch (error) {
-        await setLiquidGlass(previous).catch(() => {});
-        this.liquidGlass = previous;
-        this.error = error.message || String(error);
-      } finally {
-        this.switchingGlass = false;
       }
     },
     async loadAll() {

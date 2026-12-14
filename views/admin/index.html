@@ -6,18 +6,16 @@
     <meta name="color-scheme" content="light dark" />
     <link rel="icon" href="data:," />
     <title>AIGen 管理中心</title>
-    <link rel="stylesheet" href="./style.css?v=1.5.4" />
+    <link rel="stylesheet" href="./style.css?v=1.5.6" />
     <script defer src="./vendor/vue.global.prod.js"></script>
-    <!-- vendor/liquid-glass.js and liquid.css load only when the liquid-glass switch is on. -->
-    <script type="module" src="./app.js?v=1.5.4"></script>
+    <script type="module" src="./app.js?v=1.5.6"></script>
   </head>
   <body>
     <div id="app" v-cloak>
-      <div class="wallpaper" aria-hidden="true"></div>
       <main class="workspace">
         <header class="masthead">
           <div class="brand">
-            <glass-orb></glass-orb>
+            <span class="brand-orb">AI</span>
             <div>
               <p class="eyebrow">AIGEN · ADMIN</p>
               <h1>管理中心</h1>
@@ -25,25 +23,12 @@
           </div>
           <div class="header-actions">
             <span class="connection" :class="{online: loaded}">{{ loaded ? '账本已连接' : '正在连接' }}</span>
-            <!-- Plain switch in both modes so the effect can always be turned off. -->
-            <label v-if="loaded" class="liquid-switch">
-              <span>液态玻璃</span>
-              <input
-                type="checkbox"
-                role="switch"
-                class="plain-switch"
-                :checked="liquidGlass"
-                :disabled="switchingGlass"
-                aria-label="液态玻璃效果"
-                @change="toggleLiquidGlass($event.target.checked)"
-              />
-            </label>
-            <glass-button
-              class="refresh-glass"
+            <ui-button
+              class="refresh-button"
               label="刷新全部数据"
               :disabled="busy || loading"
               @activate="refreshAll()"
-            ></glass-button>
+            ></ui-button>
           </div>
         </header>
         <section class="metrics" aria-label="账本概览">
@@ -61,7 +46,7 @@
           {{ error }}<button v-if="loaded" @click="error=''" aria-label="关闭错误提示">×</button>
         </div>
         <div v-if="notice" class="notice success" role="status">{{ notice }}</div>
-        <nav v-if="loaded && !liquidGlass" class="page-tabs" aria-label="管理页面">
+        <nav v-if="loaded" class="page-tabs" aria-label="管理页面">
           <button
             v-for="(item, index) in pageTabs"
             :key="item.label"
@@ -89,7 +74,7 @@
                 <h2>模型定价</h2>
                 <p>填写表达式，费用和档位会自动解析。</p>
               </div>
-              <glass-button label="＋ 添加模型" :disabled="busy" @activate="newPrice()"></glass-button>
+              <ui-button label="＋ 添加模型" :disabled="busy" @activate="newPrice()"></ui-button>
             </div>
             <div class="pricing-layout">
               <aside class="panel model-list">
@@ -150,19 +135,19 @@
                   </button>
                 </div>
                 <div class="editor-footer">
-                  <glass-button
+                  <ui-button
                     v-if="draft.id"
                     label="删除此模型价格"
                     danger
                     :disabled="busy"
                     @activate="requestDeletePrice"
-                  ></glass-button
+                  ></ui-button
                   ><span v-else>按最终路由模型 ID 匹配。</span
-                  ><glass-button
+                  ><ui-button
                     label="保存模型价格"
                     :disabled="busy || !draft.model.trim()"
                     @activate="savePrice"
-                  ></glass-button>
+                  ></ui-button>
                 </div>
               </section>
               <aside class="panel preview-panel">
@@ -209,7 +194,7 @@
                 <h2>卡密管理</h2>
                 <p>按面额分类，查看有效卡密与兑换历史。</p>
               </div>
-              <glass-button label="生成卡密" :disabled="busy" @activate="openCreateCards"></glass-button>
+              <ui-button label="生成卡密" :disabled="busy" @activate="openCreateCards"></ui-button>
             </div>
             <div class="cards-summary">
               <aside class="panel redemption-panel">
@@ -217,7 +202,7 @@
                   <h3>卡密兑换率</h3>
                   <small>{{ redeemedCards }} 张已兑换</small>
                 </div>
-                <glass-ring :value="redemptionPercent"></glass-ring>
+                <ui-ring :value="redemptionPercent"></ui-ring>
               </aside>
               <div class="denominations">
                 <button
@@ -240,13 +225,13 @@
             </div>
             <section class="panel table-panel">
               <div class="table-toolbar">
-                <glass-segments
+                <ui-segments
                   :items="cardStates"
                   :selected="cardFilter.status"
                   :disabled="busy"
                   label="卡密状态"
                   @select="chooseCardState"
-                ></glass-segments
+                ></ui-segments
                 ><label class="search-field"
                   ><span>⌕</span
                   ><input
@@ -340,17 +325,17 @@
                 <h2>用户与记录</h2>
                 <p>管理余额，查询兑换、生成扣费及管理员操作。</p>
               </div>
-              <glass-button label="＋ 设置用户余额" :disabled="busy" @activate="openBalance()"></glass-button>
+              <ui-button label="＋ 设置用户余额" :disabled="busy" @activate="openBalance()"></ui-button>
             </div>
             <section class="panel table-panel">
               <div class="table-toolbar">
-                <glass-segments
+                <ui-segments
                   :items="recordKinds"
                   :selected="recordKind"
                   :disabled="busy"
                   label="记录分类"
                   @select="changeRecordKind"
-                ></glass-segments
+                ></ui-segments
                 ><label class="search-field"
                   ><span>⌕</span
                   ><input
@@ -361,12 +346,12 @@
               </div>
               <div v-if="recordKind==='users'" class="balance-filter">
                 <div><strong>仅显示负余额</strong><small>快速找到需要补足余额的用户</small></div>
-                <glass-toggle
+                <ui-toggle
                   :value="negativeOnly"
                   :disabled="busy"
                   label="仅显示负余额用户"
                   @select="toggleNegative"
-                ></glass-toggle>
+                ></ui-toggle>
               </div>
               <div class="table-scroll">
                 <table v-if="recordKind==='users'">
@@ -464,7 +449,6 @@
           </section>
         </template>
       </main>
-      <glass-nav v-if="loaded && liquidGlass" :selected="tab" :disabled="busy" @select="changeTab"></glass-nav>
       <div v-if="modal" class="modal-backdrop" @click.self="closeModal">
         <section
           class="modal-panel panel"
@@ -491,9 +475,9 @@
                 min="1"
                 max="100"
                 :disabled="busy" /></label
-            ><glass-slider :value="cardDraft.count" @select="cardDraft.count=$event"></glass-slider>
+            ><ui-slider :value="cardDraft.count" @select="cardDraft.count=$event"></ui-slider>
             <p class="muted">每批最多 100 张。生成后会放入对应面额分类。</p>
-            <glass-button label="确认生成卡密" :disabled="busy" @activate="createCards"></glass-button
+            <ui-button label="确认生成卡密" :disabled="busy" @activate="createCards"></ui-button
           ></template>
           <template v-else-if="modal.kind==='balance'">
             <div class="field-grid balance-selectors">
@@ -553,13 +537,13 @@
             <p class="balance-current">当前余额 <strong>{{ balanceDraft.expected }}</strong></p>
             <div class="field balance-modes">
               <span>调整方式</span
-              ><glass-segments
+              ><ui-segments
                 :items="balanceModes"
                 :selected="balanceDraft.mode"
                 :disabled="busy"
                 label="额度调整方式"
                 @select="chooseBalanceMode"
-              ></glass-segments>
+              ></ui-segments>
             </div>
             <label class="field"
               >{{ balanceAmountLabel }}<input
@@ -576,11 +560,11 @@
                 v-model="balanceDraft.reason"
                 :disabled="busy"
                 placeholder="选填，例如人工充值、更正余额" /></label
-            ><glass-button
+            ><ui-button
               label="确认修改余额"
               :disabled="busy || usersLoading || !balanceDraft.user_id || !balanceSelection"
               @activate="setBalance"
-            ></glass-button>
+            ></ui-button>
           </template>
           <template v-else-if="modal.kind==='generated'"
             ><p>已生成 {{ generated.codes.length }} 张，每张 {{ generated.amount }}。</p>
@@ -590,19 +574,19 @@
               :value="generated.codes.join('\n')"
               aria-label="已生成卡密"
             ></textarea
-            ><glass-button
+            ><ui-button
               label="导出本批卡密"
               @activate="downloadCodes(generated.codes, 'aigen-cards-'+generated.amount+'.txt')"
-            ></glass-button
+            ></ui-button
           ></template>
-          <glass-dialog
+          <ui-dialog
             v-else
             :title="modal.title"
             :body="modal.body"
             :disabled="busy"
             @confirm="confirmModal"
             @cancel="closeModal"
-          ></glass-dialog>
+          ></ui-dialog>
         </section>
       </div>
     </div>
