@@ -532,11 +532,11 @@ class GenerationBillingTest(unittest.IsolatedAsyncioTestCase):
         card = self.service.store.create_cards(self.owner, "2", 1)[0]
         self.assertIn(
             "成功",
-            commands.handle_command(self.service, self.event, "兑换AI卡密 " + card),
+            commands.handle_command(self.service, self.event, "AI充值 " + card),
         )
         self.assertIn(
             "已兑换",
-            commands.handle_command(self.service, self.event, "兑换AI卡密 " + card),
+            commands.handle_command(self.service, self.event, "AI充值 " + card),
         )
         await self.call(AsyncMock(return_value=b"image"))
         self.assertIn(
@@ -735,7 +735,7 @@ class SharedGenerationPathsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_registered_redemption_and_listener_execute_once_for_one_event(self):
         card = self.plugin.billing.store.create_cards("admin", "2", 1)[0]
-        self.event.message_str = "/兑换AI卡密 " + card
+        self.event.message_str = "/AI充值 " + card
         key = self.plugin._video_session_key(self.event)
         collection = {"text": []}
         self.plugin._video_collections[key] = collection
@@ -775,16 +775,16 @@ class SharedGenerationPathsTest(unittest.IsolatedAsyncioTestCase):
     async def test_registered_redemption_keeps_usage_and_custom_prefix_arguments(self):
         from test_video_plugin import Event
 
-        self.event.message_str = "/兑换AI卡密"
+        self.event.message_str = "/AI充值"
         result = [part async for part in self.plugin.redeem_card_command(self.event)]
-        self.assertIn("用法：/兑换AI卡密", result[0][0].text)
+        self.assertIn("用法：/AI充值", result[0][0].text)
         self.assertEqual(self.plugin.billing.store.balance(self.owner), (10000000, 0))
         card = self.plugin.billing.store.create_cards("admin", "2", 1)[0]
-        invalid = Event([], text="/兑换AI卡密 " + card + " 多余参数")
+        invalid = Event([], text="/AI充值 " + card + " 多余参数")
         invalid.get_platform_name = lambda: "aiocqhttp"
         result = [part async for part in self.plugin.redeem_card_command(invalid, card)]
-        self.assertIn("用法：/兑换AI卡密", result[0][0].text)
-        custom = Event([], text=".兑换AI卡密 " + card)
+        self.assertIn("用法：/AI充值", result[0][0].text)
+        custom = Event([], text=".AI充值 " + card)
         custom.get_platform_name = lambda: "aiocqhttp"
         result = [part async for part in self.plugin.redeem_card_command(custom, card)]
         self.assertIn("兑换成功", result[0][0].text)

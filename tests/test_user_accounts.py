@@ -103,9 +103,9 @@ class CallerTest(unittest.IsolatedAsyncioTestCase):
                     for row in self.finance.listing("users")["rows"]
                 )
             )
-        event = self.event("alias-invalid", "/兑换ai卡密 one two")
+        event = self.event("alias-invalid", "/ai充值 one two")
         result = [part async for part in self.plugin.redeem_card_command(event, "one")]
-        self.assertIn("用法：/兑换AI卡密", result[0][0].text)
+        self.assertIn("用法：/AI充值", result[0][0].text)
 
     async def test_new_help_aliases_are_not_collected_and_keep_configured_help(self):
         self.plugin.conf["help_text"] = "管理员自定义帮助"
@@ -269,7 +269,7 @@ class AliasContractTest(unittest.TestCase):
             "AI帮助": {"ai帮助", "AI菜单", "ai菜单"},
             "AI余额": {"ai余额"},
             "AI账单": {"ai账单"},
-            "兑换AI卡密": {"兑换ai卡密"},
+            "AI充值": {"ai充值", "兑换AI卡密", "兑换ai卡密"},
             "生视频": {"生成视频", "视频"},
             "生音频": {"音频"},
         }.items():

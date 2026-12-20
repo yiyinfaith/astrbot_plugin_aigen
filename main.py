@@ -858,10 +858,10 @@ class ImageGeneratorPlugin(Star):
             text = (command + " " + arguments).strip()
         return await self._dispatch_billing_command(event, text)
 
-    @filter.command("兑换AI卡密", alias={"兑换ai卡密"}, prefix_optional=False)
+    @filter.command("AI充值", alias={"ai充值", "兑换AI卡密", "兑换ai卡密"}, prefix_optional=False)
     async def redeem_card_command(self, event: AstrMessageEvent, card: str = ""):
-        """兑换 AIGen 卡密并充值当前用户余额。用法：/兑换AI卡密 <卡密>，建议私聊兑换。"""
-        result = await self._registered_billing_command(event, "兑换AI卡密", card)
+        """兑换 AIGen 卡密并充值当前用户余额。用法：/AI充值 <卡密>，建议私聊兑换。"""
+        result = await self._registered_billing_command(event, "AI充值", card)
         if result is not None:
             yield result
 

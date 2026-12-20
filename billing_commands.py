@@ -8,8 +8,11 @@ from .billing import BillingError, money
 COMMANDS = {
     "AI余额": "AI余额",
     "ai余额": "AI余额",
-    "兑换AI卡密": "兑换AI卡密",
-    "兑换ai卡密": "兑换AI卡密",
+    "AI充值": "AI充值",
+    "ai充值": "AI充值",
+    # 旧名称，已经发出去的说明里还有
+    "兑换AI卡密": "AI充值",
+    "兑换ai卡密": "AI充值",
     "AI账单": "AI账单",
     "ai账单": "AI账单",
 }
@@ -36,10 +39,10 @@ def handle_command(service, event, text: str) -> str:
         store = service.store
         if command == "AI余额":
             available, _held = store.balance(owner)
-            return f"用户 ID：{event.get_sender_id()}\n余额：{money(available)}\n/AI账单 查询订单；/兑换AI卡密 <卡密> 充值。"
-        if command == "兑换AI卡密":
+            return f"用户 ID：{event.get_sender_id()}\n余额：{money(available)}\n/AI账单 查询订单；/AI充值 <卡密> 充值。"
+        if command == "AI充值":
             if len(args) != 1:
-                return "用法：/兑换AI卡密 <卡密>，建议私聊机器人兑换。"
+                return "用法：/AI充值 <卡密>，建议私聊机器人兑换。"
             amount = store.redeem(owner, args[0])
             available, _held = store.balance(owner)
             return f"兑换成功，充值 {money(amount)}。余额 {money(available)}。"

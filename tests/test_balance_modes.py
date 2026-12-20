@@ -125,7 +125,7 @@ class AdjustmentTest(unittest.TestCase):
             self.billing.store.begin(self.owner, "video", "model", 1000000, {})
         self.assertEqual(
             str(caught.exception),
-            "用户余额不足；请发送“/AI余额”查询，或发送“/兑换AI卡密 xxxxxx”进行充值（中间记得加空格，否则充值失败，需迅速撤回重试）。",
+            "用户余额不足；请发送“/AI余额”查询，或发送“/AI充值 xxxxxx”进行充值（中间记得加空格，否则充值失败，需迅速撤回重试）。",
         )
 
 
