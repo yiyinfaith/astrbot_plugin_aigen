@@ -961,8 +961,6 @@ class ImageGeneratorPlugin(Star):
             if result:
                 yield event.chain_result(result)
             return
-        if self._is_portrait_lookup(event, text):
-            return
         text_request = self._resolve_text_command(event, raw_text, has_prefix)
         if text_request is not None and (has_prefix or not collection):
             event.stop_event()
@@ -1132,20 +1130,6 @@ class ImageGeneratorPlugin(Star):
             )
         if result:
             yield event.chain_result(result)
-
-    @staticmethod
-    def _is_portrait_lookup(event: AstrMessageEvent, text: str) -> bool:
-        """Tell the /画像 command apart from the preset keyword 画像.
-
-        The typed command prefix decides, because waking the bot by @mention or
-        private chat also counts as "prefixed" for AstrBot commands.
-        """
-        if text.split(maxsplit=1)[:1] != ["画像"]:
-            return False
-        if plain_text(event).startswith(("/", "#", "!", "！")):
-            return True
-        extra = getattr(event, "get_extra", None)
-        return bool(callable(extra) and extra("_consumed_wake_prefix"))
 
     def _resolve_text_command(
         self, event: AstrMessageEvent, raw: str, has_prefix: bool
@@ -1323,16 +1307,6 @@ class ImageGeneratorPlugin(Star):
             await self.data_mgr.record_usage(
                 event.get_sender_id(), event.get_group_id(), "text"
             )
-            if target:
-                await self.data_mgr.save_portrait(
-                    target,
-                    {
-                        "nickname": profile["nickname"],
-                        "preset": preset,
-                        "text": result.text,
-                        "time": int(datetime.now(timezone.utc).timestamp()),
-                    },
-                )
         except Exception:  # noqa: BLE001
             logger.exception("Could not record text usage; delivering the answer")
         text = result.text
@@ -1350,25 +1324,6 @@ class ImageGeneratorPlugin(Star):
         result = await self._run_text_request(event, request) if request else None
         if result:
             yield event.chain_result(result)
-
-    @filter.command("画像", prefix_optional=False)
-    async def view_portrait_command(self, event: AstrMessageEvent):
-        """查看群友最近一次的文字分析结果，不重新生成、不扣费。用法：/画像 @群友；不带 / 则重新分析。"""
-        event.stop_event()
-        if error := self._register_user(event):
-            yield event.chain_result([Plain(error)])
-            return
-        target = mentioned_user(event, self._bot_id(event))
-        if not self.text_conf.get("enabled", True):
-            reply = "生文字功能已关闭。"
-        elif event.get_platform_name() != "aiocqhttp" or not target:
-            reply = "用法：/画像 @群友，查看上一次的分析结果；画像 @群友（不带 /），重新分析。仅支持 QQ 群聊。"
-        elif not (saved := self.data_mgr.get_portrait(target)):
-            reply = "暂无该用户的画像记录，发送“画像 @群友”（不带 /）即可生成。"
-        else:
-            name = saved.get("nickname") or target
-            reply = f"【{name}】的{saved.get('preset') or '画像'}\n{saved['text']}"
-        yield event.chain_result([Plain(reply)])
 
     def _resolve_file_command(self, raw: str) -> tuple[str, str] | None:
         """Match a file generation command (/生文件 /生成文件 /文件 and the configured prefixes)."""

@@ -1,4 +1,4 @@
-"""Offline tests for text presets, chat history collection, billing and portraits."""
+"""Offline tests for text presets, chat history collection, and billing."""
 
 import asyncio
 import importlib
@@ -285,7 +285,6 @@ class TextModuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             "读取群聊记录失败", await self.send(mention("画像", bot=self.bot))
         )
-        self.assertIsNone(self.plugin.data_mgr.get_portrait("123"))
 
     async def test_temporary_errors_retry_and_charge_once(self):
         balance = self.price(expression='tier("base", fixed(1))')
@@ -381,32 +380,15 @@ class TextModuleTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(hint, await self.send(mention("画像", bot=self.bot)))
         self.assertEqual((self.bot.pages, self.requests), (0, []))
 
-    async def test_saved_portrait_can_be_viewed(self):
-        async def view(event):
-            return [r async for r in self.plugin.view_portrait_command(event)][0][
-                0
-            ].text
-
-        look = mention("/画像", woken=True)
-        self.assertIn("暂无", await view(look))
-        await self.send(mention("画像", bot=self.bot))
-        self.assertEqual(await view(look), "【小明】的画像\n他很友善")
-
-        # The typed slash looks up the saved result; waking by @bot generates.
-        fresh = mention("/画像", woken=True)
-        self.assertEqual((await self.send(fresh), fresh.stopped), ("", False))
-        self.assertEqual(len(self.requests), 1)
-        woken = mention("画像", bot=self.bot, woken=True)
-        self.assertEqual(await self.send(woken), "他很友善")
-        custom = mention("。画像", woken=True)
-        custom.message_str = custom.message_str.lstrip("。")
-        custom.set_extra("_consumed_wake_prefix", "。")
-        self.assertEqual(await self.send(custom), "")
-        self.assertEqual(len(self.requests), 2)
-
-        reloaded = DataManager(Path(self.directory.name), {})
-        await reloaded.initialize()
-        self.assertEqual(reloaded.get_portrait("123")["preset"], "画像")
+    async def test_presets_run_the_same_with_and_without_a_prefix(self):
+        for text, woken in (("画像", False), ("/画像", True), ("画像", True)):
+            with self.subTest(text=text, woken=woken):
+                event = mention(text, bot=self.bot, woken=woken)
+                self.assertEqual(await self.send(event), "他很友善")
+                self.assertTrue(event.stopped)
+        self.assertEqual(len(self.requests), 3)
+        source = (Path(__file__).parents[1] / "main.py").read_text("utf-8")
+        self.assertNotIn('command("画像"', source)
 
 
 if __name__ == "__main__":
