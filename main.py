@@ -116,8 +116,6 @@ class ImageGeneratorPlugin(Star):
         "文件": "auto",
     }
     _AUDIO_COMMANDS: ClassVar[set[str]] = {"生音频", "音频"}
-    # Everyday words: these aliases always need the AstrBot prefix.
-    _COMMON_WORDS: ClassVar[set[str]] = {"视频", "音频", "文件"}
 
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -415,14 +413,21 @@ class ImageGeneratorPlugin(Star):
         return re.sub(r"(?:^|\s)@[^\s]+\s*", " ", text).strip()
 
     def _resolve_preset_prompt(
-        self, text: str, kind: str = "image"
+        self, text: str, kind: str = "image", *, has_prefix: bool = True
     ) -> tuple[str, str, str] | None:
-        """Resolve a keyword preset anywhere in the message.
+        """Resolve a preset keyword anywhere in the message.
 
-        The matching rule uses fuzzy matching (``keyword in text``) instead of
-        requiring the keyword to be the first token.  This allows
-        messages such as ``@小明手办化`` and ``请手办化`` to trigger while the
-        image collector still obtains the actual ``At`` component/avatar.
+        A keyword is a whole word; a QQ ``@mention`` counts as its boundary. Only a
+        message with an AstrBot prefix may contain an audio keyword inside longer
+        text, so that ordinary conversation never starts a recording.
+
+        Args:
+            text: Message text.
+            kind: image, video or audio.
+            has_prefix: Whether the message carried a command prefix or @bot.
+
+        Returns:
+            The expanded prompt, the keyword and the model, or None.
         """
         clean = self._clean_message(text)
         if not clean:
@@ -443,14 +448,10 @@ class ImageGeneratorPlugin(Star):
         )
         default_model = "nano-banana" if kind == "image" else ""
         model = str(conf.get("model", default_model) or default_model)
-        prefix = {"image": "生图", "video": "生视频", "audio": "生音频"}[kind]
-        if clean == prefix or clean.startswith(prefix + " "):
-            return clean[len(prefix) :].strip(), "自定义", model
-
         matched = match_keyword_in_text(
             clean,
             prompt_map,
-            require_boundaries=kind in {"image", "video"},
+            require_boundaries=kind != "audio" or not has_prefix,
         )
         if matched:
             key, match_at = matched
@@ -893,7 +894,7 @@ class ImageGeneratorPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=100)
     async def on_preset_request(self, event: AstrMessageEvent, ctx=None):
-        """Route image/video prefixes and the longest preset without duplicates."""
+        """Route prefixed commands, collected materials and the longest preset."""
         raw_text = self._event_message_text(event)
         text = self._clean_message(raw_text)
         key = self._video_session_key(event)
@@ -915,23 +916,15 @@ class ImageGeneratorPlugin(Star):
             return
         has_prefix = self._has_astrbot_prefix(event, raw_text)
         collection = self._video_collections.get(key)
-        # Material messages may start with any word, so during a collection
-        # only prefixed commands count.
-        first_word = (text.split(maxsplit=1) or [""])[0]
-        bare_command = (
-            not self.conf.get("custom_prompt_need_prefix", True)
-            and first_word not in self._COMMON_WORDS
-        )
-        starts_task = has_prefix or (bare_command and not collection)
         audio_argument = self._resolve_audio_command(raw_text)
-        if audio_argument is not None and starts_task:
+        if audio_argument is not None and has_prefix:
             event.stop_event()
             result = await self._start_audio_request(event, audio_argument)
             if result:
                 yield event.chain_result(result)
             return
         file_cmd = self._resolve_file_command(raw_text)
-        if file_cmd is not None and starts_task:
+        if file_cmd is not None and has_prefix:
             event.stop_event()
             file_target, file_prompt = file_cmd
             result = await self._collect_video_request(
@@ -951,13 +944,7 @@ class ImageGeneratorPlugin(Star):
             if result:
                 yield event.chain_result(result)
             return
-        image_start = self._resolve_preset_prompt(raw_text, "image")
-        if has_prefix and (
-            any(
-                text == cmd or text.startswith(cmd + " ") for cmd in self._DRAW_COMMANDS
-            )
-            or (image_start is not None and image_start[1] == "自定义")
-        ):
+        if has_prefix and self._starts_with_command(text, self._DRAW_COMMANDS):
             collection = None
         control = text in {
             "生成",
@@ -968,16 +955,9 @@ class ImageGeneratorPlugin(Star):
         } and has_prefix
         if collection or control:
             event.stop_event()
-            restart = self._resolve_preset_prompt(raw_text, "video")
-            is_start = (
-                any(
-                    text == cmd or text.startswith(cmd + " ")
-                    for cmd in self._VIDEO_COMMANDS
-                )
-                and has_prefix
+            is_start = has_prefix and self._starts_with_command(
+                text, self._VIDEO_COMMANDS
             )
-            if restart is not None and restart[1] == "自定义":
-                is_start = is_start or has_prefix or bare_command
             restart_prompt = None
             restart_preset = "自定义"
             if is_start and not control:
@@ -998,54 +978,34 @@ class ImageGeneratorPlugin(Star):
             for command in self._HELP_COMMANDS
         ):
             return
-        # Registered commands handle prefixed/woken events. Bare commands are
-        # handled here only when the corresponding prefix switch is disabled.
-        kind = "image"
-        command_kind = next(
-            (
-                k
-                for k, commands in (
-                    ("image", self._DRAW_COMMANDS),
-                    ("video", self._VIDEO_COMMANDS),
-                )
-                if any(text == cmd or text.startswith(cmd + " ") for cmd in commands)
-            ),
-            None,
-        )
-        if command_kind:
-            if has_prefix or not bare_command:
-                return
-            kind = command_kind
-            resolved = (
-                self._resolve_video_prompt(text)
-                if kind == "video"
-                else self._resolve_draw_prompt(text)
-            )
-        else:
-            preset_needs_prefix = self.conf.get("preset_need_prefix", False)
-            # Drop what the prefix rules reject before picking the longest match, so
-            # an ineligible preset cannot shadow a valid one. An audio preset matches
-            # inside longer text and starts a recording, so it always needs a prefix.
-            candidates = []
-            for k in ("image", "video", "audio"):
-                r = self._resolve_preset_prompt(text, k)
-                if r is None:
-                    continue
-                allowed = (
-                    bare_command
-                    if r[1] == "自定义"
-                    else k != "audio" and not preset_needs_prefix
-                )
-                if has_prefix or allowed:
-                    candidates.append((k, r))
-            if not candidates:
-                return
-            kind, resolved = max(
-                candidates, key=lambda item: (item[1][1] == "自定义", len(item[1][1]))
-            )
-        if resolved is None or (not resolved[0] and kind != "video"):
+        # Registered commands handle prefixed messages; without a prefix a command
+        # word is ordinary conversation.
+        if self._starts_with_command(
+            text,
+            {
+                *self._DRAW_COMMANDS,
+                *self._VIDEO_COMMANDS,
+                *self._AUDIO_COMMANDS,
+                *self._FILE_COMMANDS,
+            },
+        ):
             return
-        prompt, preset_name, model = resolved
+        if not has_prefix and self.conf.get("preset_need_prefix", False):
+            return
+        candidates = [
+            (kind, resolved)
+            for kind in ("image", "video", "audio")
+            if (
+                resolved := self._resolve_preset_prompt(
+                    text, kind, has_prefix=has_prefix
+                )
+            )
+        ]
+        if not candidates:
+            return
+        kind, (prompt, preset_name, model) = max(
+            candidates, key=lambda item: len(item[1][1])
+        )
         event.stop_event()
         if kind == "audio":
             result = await self._collect_video_request(
@@ -1080,6 +1040,11 @@ class ImageGeneratorPlugin(Star):
             )
         if result:
             yield event.chain_result(result)
+
+    @staticmethod
+    def _starts_with_command(text: str, commands) -> bool:
+        """Return whether the first word of a message is one of the commands."""
+        return any(text == cmd or text.startswith(cmd + " ") for cmd in commands)
 
     @staticmethod
     def _progress_text(icon: str, preset: str) -> str:
@@ -1121,10 +1086,7 @@ class ImageGeneratorPlugin(Star):
         if name is None:
             return None
         is_custom = name == custom
-        if not has_prefix and conf.get(
-            "custom_prompt_need_prefix" if is_custom else "preset_need_prefix",
-            is_custom,
-        ):
+        if not has_prefix and (is_custom or conf.get("preset_need_prefix", False)):
             return None
         target = mentioned_user(event, self._bot_id(event))
         # Typed segments exclude the "@nickname(id)" text added by the adapter.

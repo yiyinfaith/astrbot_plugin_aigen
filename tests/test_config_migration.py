@@ -87,7 +87,7 @@ class ConfigSchemaTest(unittest.TestCase):
         self.assertTrue(all(group["collapsed"] for group in self.schema.values()))
         self.assertEqual(hidden, LEGACY_KEYS)
         self.assertLessEqual(
-            len([key for key, node in rows if not node.get("invisible")]), 73
+            len([key for key, node in rows if not node.get("invisible")]), 72
         )
 
     def test_conditions_reference_an_existing_setting_of_the_same_group(self):

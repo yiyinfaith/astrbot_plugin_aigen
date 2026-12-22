@@ -774,30 +774,34 @@ class VideoPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, [])
         self.plugin.video_mgr.generate.assert_not_awaited()
 
-    async def test_everyday_words_never_start_a_task_without_a_prefix(self):
-        self.plugin.conf["custom_prompt_need_prefix"] = False
+    async def test_commands_always_need_a_prefix(self):
+        self.plugin.data_mgr.prompt_map = {"手办化": "make a figure"}
         self.plugin._collect_video_request = AsyncMock(return_value=[])
         self.plugin._start_audio_request = AsyncMock(return_value=[])
-        for text in ("视频 发我一下", "音频 坏了", "文件 在群里", "视频", "文件"):
+        self.plugin._generate = AsyncMock(return_value=[])
+        for text in (
+            "生图 猫",
+            "画图 手办化",
+            "生视频 海边",
+            "视频 发我一下",
+            "生音频 朗读",
+            "音频 坏了",
+            "生文件 周报",
+            "文件 手办化",
+            "生文字 写首诗",
+            "视频",
+        ):
             event = Event([], text)
             self.assertEqual([x async for x in self.plugin.on_preset_request(event)], [])
             self.assertFalse(event.stopped, text)
         self.plugin._collect_video_request.assert_not_awaited()
         self.plugin._start_audio_request.assert_not_awaited()
-        for text in ("生视频 海边", "生文件 周报", "/视频 海边", "/文件 周报"):
-            event = Event([], text)
-            async for _ in self.plugin.on_preset_request(event):
-                pass
-        for text in ("生音频 朗读", "/音频 朗读"):
+        self.plugin._generate.assert_not_awaited()
+        for text in ("/文件 周报", "/音频 朗读"):
             async for _ in self.plugin.on_preset_request(Event([], text)):
                 pass
-        kinds = [
-            call.kwargs.get("kind", "video")
-            for call in self.plugin._collect_video_request.await_args_list
-        ]
-        # A prefixed /视频 is handled by the registered command instead.
-        self.assertEqual(kinds, ["video", "file", "file"])
-        self.assertEqual(self.plugin._start_audio_request.await_count, 2)
+        self.plugin._collect_video_request.assert_awaited_once()
+        self.plugin._start_audio_request.assert_awaited_once()
 
     async def test_local_video_send_falls_back_to_upstream_url_with_expiry(self):
         event = Event([])

@@ -177,14 +177,20 @@ class AudioPresetCollectionTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("2段提示词", finish.sent[0][0].text)
 
-    async def test_audio_presets_need_a_prefix_and_record_per_member(self):
-        # An audio preset starts a recording, so ordinary text never triggers it,
-        # whatever the shared preset switch says.
-        for switch in (True, False):
-            self.plugin.conf["preset_need_prefix"] = switch
-            event, result = await self.receive("轻声")
-            self.assertEqual((event.stopped, result), (False, []))
-        await self.receive("/轻声")
+    async def test_audio_presets_follow_the_shared_switch_and_record_per_member(self):
+        self.plugin.conf["preset_need_prefix"] = True
+        event, result = await self.receive("轻声")
+        self.assertEqual((event.stopped, result), (False, []))
+        # The switch is off by default. Then only a whole word starts a recording,
+        # while a prefixed message may contain the keyword anywhere.
+        del self.plugin.conf["preset_need_prefix"]
+        event, result = await self.receive("他说话轻声细语的")
+        self.assertEqual((event.stopped, result), (False, []))
+        await self.receive("/请轻声一点", sender="prefixed")
+        self.assertEqual(len(self.plugin._video_collections), 1)
+        await self.receive("/取消", sender="prefixed")
+        event, result = await self.receive("轻声")
+        self.assertEqual((event.stopped, result), (True, []))
         # Another member may record at the same time; materials stay separate.
         await self.receive("/轻声讲述", sender="another-user")
         await self.receive("only mine", sender="another-user")

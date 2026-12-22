@@ -305,14 +305,6 @@ class VideoCollectionTest(unittest.IsolatedAsyncioTestCase):
             "第一段 生视频 第二段 生成视频 第三段 视频 第四段",
         )
 
-    async def test_command_without_slash_can_restart_when_allowed(self):
-        self.plugin.conf["custom_prompt_need_prefix"] = False
-        await self.receive("/生视频 旧提示词")
-        start, _ = await self.receive("生视频 新提示词")
-        self.assertTrue(start.sent)
-        await self.receive("/生成")
-        self.assertEqual(self.plugin.video_mgr.generate.await_args.args[0], "新提示词")
-
     async def test_one_unreadable_image_blocks_the_entire_submission(self):
         await self.receive("/生视频 人物转身")
         event, result = await self.receive(
