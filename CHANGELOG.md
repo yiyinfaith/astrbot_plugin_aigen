@@ -1,6 +1,6 @@
 # 更新日志
 
-## v1.6.0
+## 未发布
 
 新增「✍️ 生文字设置」，合并 [astrbot_plugin_portrayal](https://github.com/Zhalstar/astrbot_plugin_portrayal)（人物画像）的分析功能：
 
