@@ -60,19 +60,16 @@ def message(index, uid, text):
 class TextEvent(behavior.Event):
     unified_msg_origin = "bot:GroupMessage:group"
 
-    def __init__(self, chain, text, *, woken=False, bot=None, sender="99", admin=False):
+    def __init__(self, chain, text, *, woken=False, bot=None, sender="99"):
         super().__init__(chain, text=text)
         self.is_at_or_wake_command = woken
-        self.bot, self._sender_id, self.admin = bot, sender, admin
+        self.bot, self._sender_id = bot, sender
 
     def get_self_id(self):
         return "10000"
 
     def get_platform_name(self):
         return "aiocqhttp"
-
-    def is_admin(self):
-        return self.admin
 
 
 def mention(text, rest="", woken=False, target="123", **kwargs):
@@ -128,8 +125,7 @@ class TextModuleTest(unittest.IsolatedAsyncioTestCase):
         plugin.context = SimpleNamespace()
         plugin.data_mgr = DataManager(root, {}, text_config=self.conf)
         await plugin.data_mgr.initialize()
-        self.context = SimpleNamespace()
-        plugin.text_mgr = text_api.TextApiManager(self.conf, root, self.context)
+        plugin.text_mgr = text_api.TextApiManager(self.conf, root)
         plugin.chat_history = chat_history.ChatHistory(self.conf)
         plugin.billing = billing.BillingService(root / "billing.sqlite3", {})
         plugin.finance = finance_store.FinanceStore(plugin.billing.store)
@@ -309,15 +305,10 @@ class TextModuleTest(unittest.IsolatedAsyncioTestCase):
         self.conf["protected_user_ids"] = ["123"]
         self.assertIn("保护名单", await self.send(mention("画像", bot=self.bot)))
         self.conf["protected_user_ids"] = []
-        self.conf["admin_presets"] = ["负画像"]
-        self.assertIn("仅管理员", await self.send(mention("负画像", bot=self.bot)))
         self.assertEqual(self.requests, [])
-        self.assertEqual(
-            await self.send(mention("负画像", bot=self.bot, admin=True)), "他很友善"
-        )
         self.assertIn("QQ（OneBot）群聊", await self.send(mention("画像")))
-        hint = TextEvent([Plain("/画像")], "画像", woken=True)
-        self.assertIn("用法：画像 @群友", await self.send(hint))
+        hint = TextEvent([Plain("/正画像")], "正画像", woken=True)
+        self.assertIn("用法：正画像 @群友", await self.send(hint))
         self.conf["enabled"] = False
         silent = mention("画像", bot=self.bot)
         self.assertEqual((await self.send(silent), silent.stopped), ("", False))
@@ -384,47 +375,15 @@ class TextModuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(headers["x-goog-api-key"], "k")
         self.assertEqual(body["generationConfig"]["maxOutputTokens"], 99)
 
-    async def test_astrbot_provider_streams_and_reports_usage(self):
-        balance = self.price()
-        usage = SimpleNamespace(input=1000, output=500, input_cached=0, total=1500)
-        calls = []
-
-        class Provider:
-            def get_model(self):
-                return "writer"
-
-            async def text_chat(self, **kwargs):
-                calls.append("plain")
-                return SimpleNamespace(
-                    role="assistant", completion_text="完整", usage=usage, id="a"
-                )
-
-            async def text_chat_stream(self, **kwargs):
-                calls.append(kwargs)
-                yield SimpleNamespace(is_chunk=True, completion_text="完")
-                yield SimpleNamespace(
-                    is_chunk=False,
-                    role="assistant",
-                    completion_text="完整",
-                    usage=usage,
-                    id="b",
-                )
-
-        self.context.get_using_provider = lambda umo=None: Provider()
-        self.context.get_provider_by_id = lambda provider_id: None
-        self.plugin.text_mgr.config.update(
-            interface_mode="astrbot_provider", use_stream=True
-        )
-        self.assertEqual(await self.send(mention("画像", bot=self.bot)), "完整")
-        self.assertIn("性格标签", calls[0]["system_prompt"])
-        self.assertEqual(balance(), "9.994")
-        self.plugin.text_mgr.config["use_stream"] = False
-        self.assertEqual(await self.send(mention("画像", bot=self.bot)), "完整")
-        self.assertEqual((calls[-1], balance()), ("plain", "9.988"))
-        self.plugin.text_mgr.config["provider_id"] = "gone"
-        self.assertIn(
-            "gone 不存在或未启用", await self.send(mention("画像", bot=self.bot))
-        )
+    async def test_api_settings_are_required(self):
+        for key, hint in (
+            ("model", "默认生文字模型"),
+            ("base_url", "接口地址"),
+            ("api_keys", "API Keys"),
+        ):
+            with self.subTest(key), patch.dict(self.plugin.text_mgr.config, {key: ""}):
+                self.assertIn(hint, await self.send(mention("画像", bot=self.bot)))
+        self.assertEqual((self.bot.pages, self.requests), (0, []))
 
     async def test_saved_portrait_can_be_viewed_and_optionally_injected(self):
         async def view(event):
@@ -432,10 +391,23 @@ class TextModuleTest(unittest.IsolatedAsyncioTestCase):
                 0
             ].text
 
-        look = mention("/查看画像", woken=True)
+        look = mention("/画像", woken=True)
         self.assertIn("暂无", await view(look))
         await self.send(mention("画像", bot=self.bot))
         self.assertEqual(await view(look), "【小明】的画像\n他很友善")
+
+        # The typed slash looks up the saved result; waking by @bot generates.
+        fresh = mention("/画像", woken=True)
+        self.assertEqual((await self.send(fresh), fresh.stopped), ("", False))
+        self.assertEqual(len(self.requests), 1)
+        woken = mention("画像", bot=self.bot, woken=True)
+        self.assertEqual(await self.send(woken), "他很友善")
+        custom = mention("。画像", woken=True)
+        custom.message_str = custom.message_str.lstrip("。")
+        custom.set_extra("_consumed_wake_prefix", "。")
+        self.assertEqual(await self.send(custom), "")
+        self.assertEqual(len(self.requests), 2)
+
         reloaded = DataManager(Path(self.directory.name), {})
         await reloaded.initialize()
         self.assertEqual(reloaded.get_portrait("123")["preset"], "画像")

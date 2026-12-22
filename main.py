@@ -138,7 +138,7 @@ class ImageGeneratorPlugin(Star):
         self.video_mgr = VideoApiManager(self.video_conf, data_dir)
         self.audio_mgr = AudioApiManager(self.audio_conf, data_dir)
         self.file_mgr = FileApiManager(self.file_conf, data_dir)
-        self.text_mgr = TextApiManager(self.text_conf, data_dir, context)
+        self.text_mgr = TextApiManager(self.text_conf, data_dir)
         self.chat_history = ChatHistory(self.text_conf)
         self._text_busy: set[tuple[str, str, str]] = set()
         self._cleanup_task = None
@@ -961,6 +961,8 @@ class ImageGeneratorPlugin(Star):
             if result:
                 yield event.chain_result(result)
             return
+        if self._is_portrait_lookup(event, text):
+            return
         text_request = self._resolve_text_command(event, raw_text, has_prefix)
         if text_request is not None and (has_prefix or not collection):
             event.stop_event()
@@ -1131,6 +1133,20 @@ class ImageGeneratorPlugin(Star):
         if result:
             yield event.chain_result(result)
 
+    @staticmethod
+    def _is_portrait_lookup(event: AstrMessageEvent, text: str) -> bool:
+        """Tell the /画像 command apart from the preset keyword 画像.
+
+        The typed command prefix decides, because waking the bot by @mention or
+        private chat also counts as "prefixed" for AstrBot commands.
+        """
+        if text.split(maxsplit=1)[:1] != ["画像"]:
+            return False
+        if plain_text(event).startswith(("/", "#", "!", "！")):
+            return True
+        extra = getattr(event, "get_extra", None)
+        return bool(callable(extra) and extra("_consumed_wake_prefix"))
+
     def _resolve_text_command(
         self, event: AstrMessageEvent, raw: str, has_prefix: bool
     ) -> dict[str, str] | None:
@@ -1223,11 +1239,6 @@ class ImageGeneratorPlugin(Star):
                 ]
         elif not target:
             return [Plain(f"用法：{preset} @群友 [查询轮数]")]
-        elif (
-            preset in self._name_set(conf.get("admin_presets"))
-            and not event.is_admin()
-        ):
-            return [Plain(f"预设“{preset}”仅管理员可用。")]
         if target:
             if target in self._name_set(conf.get("protected_user_ids")):
                 return [Plain("该用户在保护名单中，不允许查询。")]
@@ -1261,7 +1272,7 @@ class ImageGeneratorPlugin(Star):
         billing = getattr(self, "billing", None)
         profile: dict[str, str] = {}
         try:
-            effective = self.text_mgr.prepare(event.unified_msg_origin)
+            effective = self.text_mgr.prepare()
             system, prompt = "", request["prompt"]
             if target:
                 if billing:
@@ -1349,9 +1360,9 @@ class ImageGeneratorPlugin(Star):
         if result:
             yield event.chain_result(result)
 
-    @filter.command("查看画像", prefix_optional=False)
+    @filter.command("画像", prefix_optional=False)
     async def view_portrait_command(self, event: AstrMessageEvent):
-        """查看群友最近一次的文字分析结果，不重新生成、不扣费。用法：/查看画像 @群友。"""
+        """查看群友最近一次的文字分析结果，不重新生成、不扣费。用法：/画像 @群友；不带 / 则重新分析。"""
         event.stop_event()
         if error := self._register_user(event):
             yield event.chain_result([Plain(error)])
@@ -1360,11 +1371,11 @@ class ImageGeneratorPlugin(Star):
         if not self.text_conf.get("enabled", True):
             reply = "生文字功能已关闭。"
         elif event.get_platform_name() != "aiocqhttp" or not target:
-            reply = "用法：/查看画像 @群友（仅支持 QQ 群聊）"
+            reply = "用法：/画像 @群友，查看上一次的分析结果；画像 @群友（不带 /），重新分析。仅支持 QQ 群聊。"
         elif target in self._name_set(self.text_conf.get("protected_user_ids")):
             reply = "该用户在保护名单中，不允许查询。"
         elif not (saved := self.data_mgr.get_portrait(target)):
-            reply = "暂无该用户的画像记录。"
+            reply = "暂无该用户的画像记录，发送“画像 @群友”（不带 /）即可生成。"
         else:
             name = saved.get("nickname") or target
             reply = f"【{name}】的{saved.get('preset') or '画像'}\n{saved['text']}"

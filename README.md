@@ -11,7 +11,7 @@ AstrBot 的生文字、生图、生视频、生音频、生文件插件：按输
 ## 快速开始
 
 1. 安装插件后进入 **AstrBot WebUI → 插件 → AIGen → 配置**。
-2. 在 ✍️ 生文字 / 🎨 生图 / 🎬 生视频 / 🎵 生音频 / 📄 生文件 设置中选择接口格式，填写接口地址和 API Keys（生文字默认使用 AstrBot 的对话模型，可不填；生音频地址与 Keys 留空时跟随生视频）。
+2. 在 ✍️ 生文字 / 🎨 生图 / 🎬 生视频 / 🎵 生音频 / 📄 生文件 设置中选择接口格式，填写接口地址和 API Keys（生音频地址与 Keys 留空时跟随生视频）。
 3. 检查各「自动路由模型」中的模型 ID，留空的路线不会提交任务。
 4. 需要收费时，进入 **插件 → AIGen → 管理中心** 设置模型价格并生成卡密；不设置价格则全部免费。
 
@@ -21,7 +21,7 @@ AstrBot 的生文字、生图、生视频、生音频、生文件插件：按输
 | --- | --- |
 | `画像 @群友 [轮数]` 等文字预设 | 按预设提示词分析该群友的聊天记录（仅 QQ 群聊） |
 | `/生文字 <提示词> [@群友] [轮数]` | 直接生成文字；同时 @群友 则按提示词分析其聊天记录 |
-| `/查看画像 @群友` | 查看最近一次分析结果，不重新生成、不扣费 |
+| `/画像 @群友`（带斜杠） | 查看最近一次分析结果，不重新生成、不扣费 |
 | `/生图 <提示词>`、`/画图 <提示词>` | 无图文生图，带图（发送、引用或 @头像）图生图，支持多图 |
 | `/<图片预设关键词>` | 使用预设提示词，只取一张图：引用图 > 发送图 > @用户头像 > 发送者头像 |
 | `/生视频`、`/生成视频`、`/视频` | 开始录入视频材料 |
@@ -149,15 +149,13 @@ AstrBot 的生文字、生图、生视频、生音频、生文件插件：按输
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `enabled` | 开 | 启用生文字 |
-| `interface_mode` | `astrbot_provider` | `astrbot_provider`（AstrBot 已配置的对话模型）、`openai_chat`、`openai_response`、`gemini_official`、`custom_endpoint` |
-| `provider_id` | 空 | `astrbot_provider` 模式使用的模型，留空跟随当前会话 |
-| `base_url`、`api_keys`、`model` | 空 | 其他模式的接口地址、Key 和模型 ID |
+| `interface_mode` | `openai_chat` | `openai_chat`、`openai_response`、`gemini_official`、`custom_endpoint` |
+| `base_url`、`api_keys`、`model` | 空 | 接口地址、Key 和模型 ID，必填（Gemini 官方模式地址可留空） |
 | `extra_prefix` | `生文字` | 自定义提示词前缀 |
 | `custom_prompt_need_prefix` | 开 | `/生文字` 需要 AstrBot 前缀 |
-| `preset_need_prefix` | 关 | 预设关键词需要 AstrBot 前缀 |
+| `preset_need_prefix` | 关 | 预设关键词需要 AstrBot 前缀；开启后「画像」预设只能通过 @机器人触发（`/画像` 用于查看结果） |
 | `generating_msg_template` | `✍️ 收到请求，正在生成 [{preset}]...` | 开始生成时的提示 |
 | `prompt_list` | 五个预设 | `触发词:提示词` |
-| `admin_presets` | 空 | 仅管理员可用的预设触发词 |
 | `default_query_rounds` | 30 | 默认查询轮数，1–200 |
 | `max_msg_count` | 500 | 最多分析的发言条数，收集够即停止查询 |
 | `history_timeout` | 60 | 查询时间上限（秒），10–1800；到时用已取得的发言分析 |
@@ -168,7 +166,7 @@ AstrBot 的生文字、生图、生视频、生音频、生文件插件：按输
 | `retry_times` | 2 | 429、5xx 或连接中断时的重试次数，0–5 |
 | `parameter_defaults` | 空 | JSON，支持 `temperature`、`top_p`、`max_tokens` |
 
-计费按最终使用的模型 ID 匹配价格，适合用 Token 价格（`p * x + c * y`）或按次价格（`fixed(...)`）。`astrbot_provider` 模式下，AstrBot 自带对话不经过本插件计费，只有生文字请求会扣费。
+计费按最终使用的模型 ID 匹配价格，适合用 Token 价格（`p * x + c * y`）或按次价格（`fixed(...)`）。
 
 ### 计费、余额与卡密
 

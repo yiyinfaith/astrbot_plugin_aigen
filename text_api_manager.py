@@ -1,24 +1,22 @@
-"""Text generation through AstrBot chat models or a dedicated model API."""
+"""Text generation through the model API configured for this section."""
 
 from __future__ import annotations
 
 import asyncio
 import re
 from dataclasses import dataclass
-from pathlib import Path
 
 import aiohttp
 from astrbot.api import logger
 
 from .billing import track
 from .chat_history import clamp
-from .file_api_manager import FileApiManager, file_request_timeout
+from .file_api_manager import FileApiManager
 from .generation_capabilities import parameter_defaults, validate_options
 from .model_capabilities import allows, has_range, merge_model_ranges
 from .video_api_manager import VideoHttpError
 from .video_router import VideoError
 
-PROVIDER_MODE = "astrbot_provider"
 API_MODES = {"openai_chat", "openai_response", "gemini_official", "custom_endpoint"}
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 
@@ -37,15 +35,8 @@ class TextApiManager(FileApiManager):
 
     label = "生文字"
 
-    def __init__(self, config: dict, data_dir: Path, context=None):
-        super().__init__(config, data_dir)
-        self.context = context
-
-    def prepare(self, umo: str | None = None) -> dict:
-        """Resolve the model and validate settings before anything is billed.
-
-        Args:
-            umo: Session whose current AstrBot chat model is used by default.
+    def prepare(self) -> dict:
+        """Validate settings before anything is billed.
 
         Returns:
             The effective configuration, including the final model ID.
@@ -54,24 +45,8 @@ class TextApiManager(FileApiManager):
             VideoError: If the section is not usable as configured.
         """
         effective = dict(self.config)
-        mode = str(effective.get("interface_mode") or PROVIDER_MODE)
+        mode = str(effective.get("interface_mode") or "openai_chat")
         effective["interface_mode"] = mode
-        if mode == PROVIDER_MODE:
-            provider_id = str(effective.get("provider_id") or "").strip()
-            provider = (
-                self.context.get_provider_by_id(provider_id)
-                if provider_id
-                else self.context.get_using_provider(umo=umo)
-            )
-            if not callable(getattr(provider, "text_chat", None)):
-                raise VideoError(
-                    f"「生文字设置」中选择的 AstrBot 对话模型 {provider_id} 不存在或未启用。"
-                    if provider_id
-                    else "AstrBot 当前没有可用的对话模型，请先配置模型提供商，或在「生文字设置」中改用其他接口模式。"
-                )
-            effective["_provider"] = provider
-            effective["model"] = str(provider.get_model() or "").strip()
-            return merge_model_ranges(effective, effective["model"])
         if mode not in API_MODES:
             raise VideoError(f"不支持的生文字接口模式：{mode}")
         model = str(effective.get("model") or "").strip()
@@ -99,10 +74,7 @@ class TextApiManager(FileApiManager):
 
     async def generate(self, effective: dict, system: str, prompt: str) -> TextResult:
         """Return the model's text, retrying only failures that produced none."""
-        if effective["interface_mode"] == PROVIDER_MODE:
-            text = await self._ask_provider(effective, system, prompt)
-        else:
-            text = await self._ask_api(effective, system, prompt)
+        text = await self._ask_api(effective, system, prompt)
         # Some gateways put the reasoning of thinking models into the answer.
         text = re.sub(r"^\s*<think>.*?</think>", "", text, flags=re.DOTALL).strip()
         if not text:
@@ -110,47 +82,6 @@ class TextApiManager(FileApiManager):
             raise VideoError("模型未返回文字内容，请稍后重试或检查模型配置。")
         track(state="completed")
         return TextResult(text, effective["model"])
-
-    async def _ask_provider(self, effective: dict, system: str, prompt: str) -> str:
-        provider = effective["_provider"]
-        request = {"prompt": prompt, "system_prompt": system}
-
-        async def ask():
-            if effective.get("use_stream"):
-                final = None
-                try:
-                    async for response in provider.text_chat_stream(**request):
-                        if not response.is_chunk:
-                            final = response
-                except NotImplementedError:
-                    final = None
-                else:
-                    return final
-            return await provider.text_chat(**request)
-
-        track(state="submitted")
-        try:
-            response = await asyncio.wait_for(ask(), file_request_timeout(effective))
-        except asyncio.TimeoutError as exc:
-            raise VideoError("等待模型回复超时。") from exc
-        if response is None:
-            return ""
-        text = str(response.completion_text or "")
-        if response.role == "err":
-            raise VideoError(text or "对话模型返回错误。")
-        usage = getattr(response, "usage", None)
-        if usage is not None and usage.total:
-            track(
-                payload={
-                    "id": response.id or "",
-                    "usage": {
-                        "input_tokens": usage.input,
-                        "output_tokens": usage.output,
-                        "input_tokens_details": {"cached_tokens": usage.input_cached},
-                    },
-                }
-            )
-        return text
 
     async def _ask_api(self, effective: dict, system: str, prompt: str) -> str:
         url = self.file_endpoint(effective)
