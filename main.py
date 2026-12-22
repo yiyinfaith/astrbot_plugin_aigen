@@ -1214,13 +1214,6 @@ class ImageGeneratorPlugin(Star):
             "rounds": rounds,
         }
 
-    @staticmethod
-    def _name_set(value: Any) -> set[str]:
-        """Read a list setting that may have been saved as one string."""
-        if isinstance(value, str):
-            value = re.split(r"[\s,，]+", value)
-        return {str(item).strip() for item in value or [] if str(item).strip()}
-
     async def _run_text_request(
         self, event: AstrMessageEvent, request: dict[str, str]
     ) -> list[Any]:
@@ -1240,8 +1233,6 @@ class ImageGeneratorPlugin(Star):
         elif not target:
             return [Plain(f"用法：{preset} @群友 [查询轮数]")]
         if target:
-            if target in self._name_set(conf.get("protected_user_ids")):
-                return [Plain("该用户在保护名单中，不允许查询。")]
             if not supports_history(event):
                 return [Plain("分析聊天记录目前仅支持 QQ（OneBot）群聊。")]
         key = self._video_session_key(event)
@@ -1372,38 +1363,12 @@ class ImageGeneratorPlugin(Star):
             reply = "生文字功能已关闭。"
         elif event.get_platform_name() != "aiocqhttp" or not target:
             reply = "用法：/画像 @群友，查看上一次的分析结果；画像 @群友（不带 /），重新分析。仅支持 QQ 群聊。"
-        elif target in self._name_set(self.text_conf.get("protected_user_ids")):
-            reply = "该用户在保护名单中，不允许查询。"
         elif not (saved := self.data_mgr.get_portrait(target)):
             reply = "暂无该用户的画像记录，发送“画像 @群友”（不带 /）即可生成。"
         else:
             name = saved.get("nickname") or target
             reply = f"【{name}】的{saved.get('preset') or '画像'}\n{saved['text']}"
         yield event.chain_result([Plain(reply)])
-
-    @filter.on_llm_request()
-    async def inject_portrait(self, event: AstrMessageEvent, req: Any):
-        """Add the speaker's saved portrait to the conversation when enabled."""
-        conf = self.text_conf
-        if (
-            not conf.get("enabled", True)
-            or not conf.get("inject_portrait", False)
-            or event.get_platform_name() != "aiocqhttp"
-        ):
-            return
-        uid = str(event.get_sender_id() or "")
-        saved = self.data_mgr.get_portrait(uid)
-        # A cloned persona is an instruction to imitate, not background facts.
-        if (
-            not saved
-            or "克隆" in str(saved.get("preset") or "")
-            or uid in self._name_set(conf.get("protected_user_ids"))
-        ):
-            return
-        req.system_prompt = (
-            f"{req.system_prompt or ''}\n\n### 当前对话用户的背景信息\n"
-            f"昵称：{saved.get('nickname') or uid}\n{saved['text']}\n"
-        )
 
     def _resolve_file_command(self, raw: str) -> tuple[str, str] | None:
         """Match a file generation command (/生文件 /生成文件 /文件 and the configured prefixes)."""

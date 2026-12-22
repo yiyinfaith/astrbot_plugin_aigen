@@ -186,18 +186,6 @@
                     "step": 1
                 }
             },
-            "protected_user_ids": {
-                "description": "【聊天记录】受保护用户名单",
-                "type": "list",
-                "default": [],
-                "hint": "填写 QQ 号，每项一个；名单中的用户不允许被分析，也不能查看画像。"
-            },
-            "inject_portrait": {
-                "description": "【画像】对话时注入用户画像",
-                "type": "bool",
-                "default": false,
-                "hint": "开启后，与机器人对话的 QQ 用户如有已保存的画像，会作为背景信息加入系统提示词；人格克隆类预设的结果不会注入。"
-            },
             "request_timeout": {
                 "description": "【网络】生文字请求超时 (秒)",
                 "type": "int",

@@ -302,10 +302,6 @@ class TextModuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.bot.pages, self.requests), (0, []))
 
     async def test_access_rules(self):
-        self.conf["protected_user_ids"] = ["123"]
-        self.assertIn("保护名单", await self.send(mention("画像", bot=self.bot)))
-        self.conf["protected_user_ids"] = []
-        self.assertEqual(self.requests, [])
         self.assertIn("QQ（OneBot）群聊", await self.send(mention("画像")))
         hint = TextEvent([Plain("/正画像")], "正画像", woken=True)
         self.assertIn("用法：正画像 @群友", await self.send(hint))
@@ -385,7 +381,7 @@ class TextModuleTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(hint, await self.send(mention("画像", bot=self.bot)))
         self.assertEqual((self.bot.pages, self.requests), (0, []))
 
-    async def test_saved_portrait_can_be_viewed_and_optionally_injected(self):
+    async def test_saved_portrait_can_be_viewed(self):
         async def view(event):
             return [r async for r in self.plugin.view_portrait_command(event)][0][
                 0
@@ -411,18 +407,6 @@ class TextModuleTest(unittest.IsolatedAsyncioTestCase):
         reloaded = DataManager(Path(self.directory.name), {})
         await reloaded.initialize()
         self.assertEqual(reloaded.get_portrait("123")["preset"], "画像")
-
-        speaker = TextEvent([], "你好", sender="123")
-        request = SimpleNamespace(system_prompt="人格")
-        await self.plugin.inject_portrait(speaker, request)
-        self.assertEqual(request.system_prompt, "人格")
-        self.conf["inject_portrait"] = True
-        await self.plugin.inject_portrait(speaker, request)
-        self.assertIn("他很友善", request.system_prompt)
-        await self.send(mention("克隆人格", bot=self.bot))
-        request.system_prompt = "人格"
-        await self.plugin.inject_portrait(speaker, request)
-        self.assertEqual(request.system_prompt, "人格")
 
 
 if __name__ == "__main__":

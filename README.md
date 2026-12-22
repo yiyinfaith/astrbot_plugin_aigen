@@ -160,8 +160,6 @@ AstrBot 的生文字、生图、生视频、生音频、生文件插件：按输
 | `max_msg_count` | 500 | 最多分析的发言条数，收集够即停止查询 |
 | `history_timeout` | 60 | 查询时间上限（秒），10–1800；到时用已取得的发言分析 |
 | `history_cache_minutes` | 30 | 聊天记录缓存分钟数，0 为不缓存 |
-| `protected_user_ids` | 空 | 不允许被分析和查看的 QQ 号 |
-| `inject_portrait` | 关 | 对话时把用户已保存的画像加入系统提示词 |
 | `request_timeout` | 300 | 单次模型请求超时（秒），30–3600 |
 | `retry_times` | 2 | 429、5xx 或连接中断时的重试次数，0–5 |
 | `parameter_defaults` | 空 | JSON，支持 `temperature`、`top_p`、`max_tokens` |
