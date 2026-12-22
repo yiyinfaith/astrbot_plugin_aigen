@@ -30,7 +30,12 @@ from .video_api_manager import (
     render_template,
 )
 from .video_router import InvalidMediaError, VideoError
-from .utils import UnsafeUrlError, concise_error_detail, ensure_safe_artifact_url
+from .utils import (
+    UnsafeUrlError,
+    check_artifact_url,
+    concise_error_detail,
+    error_text,
+)
 
 
 @dataclass
@@ -579,7 +584,16 @@ class AudioApiManager(VideoApiManager):
                     mime = source[5:].split(";", 1)[0]
                     raw = base64.b64decode(source.split(",", 1)[1], validate=True)
                 else:
-                    path = await self.download_audio(source)
+                    try:
+                        path = await self.download_audio(source)
+                    except asyncio.TimeoutError as exc:
+                        raise VideoError(
+                            "参考音频下载超时，尚未提交生成。请稍后重试或更换链接。"
+                        ) from exc
+                    except (aiohttp.ClientError, OSError) as exc:
+                        raise VideoError(
+                            f"参考音频下载失败，尚未提交生成：{error_text(exc)}"
+                        ) from exc
                     try:
                         raw = await asyncio.to_thread(path.read_bytes)
                     finally:
@@ -906,8 +920,9 @@ class AudioApiManager(VideoApiManager):
                 aiohttp.ClientError,
                 asyncio.TimeoutError,
             ) as exc:
+                reason = "下载超时" if isinstance(exc, asyncio.TimeoutError) else error_text(exc)
                 raise AudioDownloadError(
-                    f"音频已生成但下载失败（ID：{task_id}）：{exc}", artifact_url
+                    f"音频已生成但下载失败（ID：{task_id}）：{reason}", artifact_url
                 ) from exc
         info.update(status="completed", path=str(path))
         await self._save_job_record(record, info)
@@ -937,7 +952,7 @@ class AudioApiManager(VideoApiManager):
         path = self.data_dir / (uuid.uuid4().hex + ".part")
         maximum = self.max_download_mb * 1024 * 1024
         timeout = self.download_timeout
-        base_host = (urlsplit(str(self.config.get("base_url") or "")).hostname or "").lower()
+        base_url = str(self.config.get("base_url") or "")
         session = await self._get_session()
         use_proxy = (
             self.config.get("proxy_url")
@@ -947,10 +962,10 @@ class AudioApiManager(VideoApiManager):
 
         try:
             current = url
-            ensure_safe_artifact_url(current, base_host)
             downloaded = False
             for _hop in range(6):
                 cur_proxy = self._get_request_proxy(current, use_proxy)
+                await check_artifact_url(current, base_url, proxied=bool(cur_proxy))
                 async with session.get(
                     current,
                     headers={},
@@ -963,7 +978,6 @@ class AudioApiManager(VideoApiManager):
                         if not loc:
                             raise aiohttp.ClientError("重定向缺少 Location")
                         current = urljoin(current, loc)
-                        ensure_safe_artifact_url(current, base_host)
                         continue
                     response.raise_for_status()
                     total = 0
@@ -971,7 +985,9 @@ class AudioApiManager(VideoApiManager):
                         async for chunk in response.content.iter_chunked(65536):
                             total += len(chunk)
                             if total > maximum:
-                                raise VideoError("音频超过下载大小上限。")
+                                raise VideoError(
+                                    f"音频超过 {self.max_download_mb} MB 的下载上限，请从上游取回原音频。"
+                                )
                             out.write(chunk)
                     downloaded = True
                     break

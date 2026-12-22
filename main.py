@@ -43,6 +43,7 @@ from .billing import BillingError, BillingService, billed_call
 from .billing_commands import COMMANDS as BILLING_COMMANDS
 from .billing_commands import handle_command
 from .chat_history import (
+    MAX_ROUNDS,
     ChatHistory,
     build_material,
     member_profile,
@@ -89,6 +90,7 @@ from .image_router import select_image_route
 from .model_capabilities import allows, has_range
 from .text_api_manager import TextApiManager
 from .utils import (
+    error_text,
     extract_image_urls_from_text,
     friendly_generation_error,
     match_keyword_in_text,
@@ -402,6 +404,42 @@ class ImageGeneratorPlugin(Star):
         return bool(getattr(event, "is_at_or_wake_command", False))
 
     @staticmethod
+    def _addressed_explicitly(event: AstrMessageEvent, text: str) -> bool:
+        """Return whether the user typed a prefix or mentioned the bot.
+
+        AstrBot wakes on every private message, so there the wake state alone says
+        nothing about what the user typed.
+        """
+        if str(text or "").lstrip().startswith(("/", "#", "!", "！")):
+            return True
+        if not getattr(event, "is_at_or_wake_command", False):
+            return False
+        if event.get_group_id():
+            return True
+        original = getattr(getattr(event, "message_obj", None), "message_str", None)
+        extra = getattr(event, "get_extra", None)
+        return bool(callable(extra) and extra("_consumed_wake_prefix")) or (
+            isinstance(original, str) and original.strip() != str(text or "").strip()
+        )
+
+    @staticmethod
+    def _command_rest(text: str, commands) -> str | None:
+        """Return what follows a leading command word, or None without one.
+
+        Any whitespace ends the word, because users often continue on a new line.
+        """
+        for command in sorted(commands, key=len, reverse=True):
+            rest = text[len(command) :]
+            if text.startswith(command) and (not rest or rest[0].isspace()):
+                return rest.strip()
+        return None
+
+    @staticmethod
+    def _input_error(exc: Exception) -> str:
+        """Describe why the materials of a request could not be read."""
+        return str(exc).strip()[:300] or "有材料无法读取，请重新发送。"
+
+    @staticmethod
     def _remove_mention_prefix(text: str) -> str:
         """Drop textual @mentions that precede a matched preset keyword.
 
@@ -424,7 +462,7 @@ class ImageGeneratorPlugin(Star):
         Args:
             text: Message text.
             kind: image, video or audio.
-            has_prefix: Whether the message carried a command prefix or @bot.
+            has_prefix: Whether the user typed a command prefix or mentioned the bot.
 
         Returns:
             The expanded prompt, the keyword and the model, or None.
@@ -465,12 +503,10 @@ class ImageGeneratorPlugin(Star):
 
     def _resolve_video_prompt(self, raw: str) -> tuple[str, str, str]:
         clean = self._clean_message(raw)
-        for command in self._VIDEO_COMMANDS:
-            if clean == command:
-                return "", "自定义", str(self.video_conf.get("model", ""))
-            if clean.startswith(command + " "):
-                clean = clean[len(command) :].strip()
-                break
+        rest = self._command_rest(clean, self._VIDEO_COMMANDS)
+        clean = clean if rest is None else rest
+        if not clean:
+            return "", "自定义", str(self.video_conf.get("model", ""))
         return self._resolve_preset_prompt(clean, "video") or (
             clean,
             "自定义",
@@ -480,12 +516,10 @@ class ImageGeneratorPlugin(Star):
     def _resolve_draw_prompt(self, raw: str) -> tuple[str, str, str]:
         """Resolve ``/生图 <custom prompt>`` or an optional preset keyword."""
         clean = self._clean_message(raw)
-        for command in self._DRAW_COMMANDS:
-            if clean == command:
-                return "", "自定义", str(self.conf.get("model", "nano-banana"))
-            if clean.startswith(command + " "):
-                clean = clean[len(command) :].strip()
-                break
+        rest = self._command_rest(clean, self._DRAW_COMMANDS)
+        clean = clean if rest is None else rest
+        if not clean:
+            return "", "自定义", str(self.conf.get("model", "nano-banana"))
         resolved = self._resolve_preset_prompt(clean)
         if resolved is not None:
             return resolved
@@ -900,10 +934,7 @@ class ImageGeneratorPlugin(Star):
         key = self._video_session_key(event)
         if self._terminating:
             return
-        if any(
-            text == command or text.startswith(command + " ")
-            for command in self._HELP_COMMANDS
-        ):
+        if self._starts_with_command(text, self._HELP_COMMANDS):
             return
         if (
             text.split(maxsplit=1)[:1]
@@ -973,11 +1004,6 @@ class ImageGeneratorPlugin(Star):
             return
         if not text:
             return
-        if any(
-            text == command or text.startswith(command + " ")
-            for command in self._HELP_COMMANDS
-        ):
-            return
         # Registered commands handle prefixed messages; without a prefix a command
         # word is ordinary conversation.
         if self._starts_with_command(
@@ -992,12 +1018,13 @@ class ImageGeneratorPlugin(Star):
             return
         if not has_prefix and self.conf.get("preset_need_prefix", False):
             return
+        explicit = self._addressed_explicitly(event, raw_text)
         candidates = [
             (kind, resolved)
             for kind in ("image", "video", "audio")
             if (
                 resolved := self._resolve_preset_prompt(
-                    text, kind, has_prefix=has_prefix
+                    text, kind, has_prefix=explicit
                 )
             )
         ]
@@ -1028,7 +1055,7 @@ class ImageGeneratorPlugin(Star):
             try:
                 images = await self._extract_images(event, prompt, preset_name)
             except (ValueError, OSError) as exc:
-                yield event.chain_result([Plain(str(exc))])
+                yield event.chain_result([Plain(self._input_error(exc))])
                 return
             result = await self._generate(
                 event,
@@ -1044,7 +1071,7 @@ class ImageGeneratorPlugin(Star):
     @staticmethod
     def _starts_with_command(text: str, commands) -> bool:
         """Return whether the first word of a message is one of the commands."""
-        return any(text == cmd or text.startswith(cmd + " ") for cmd in commands)
+        return ImageGeneratorPlugin._command_rest(text, commands) is not None
 
     @staticmethod
     def _progress_text(icon: str, preset: str) -> str:
@@ -1072,31 +1099,37 @@ class ImageGeneratorPlugin(Star):
         conf = getattr(self, "text_conf", {})
         presets = getattr(self.data_mgr, "text_prompt_map", {})
         custom = "生文字"
-        text = self._remove_mention_prefix(self._clean_message(raw))
-        name = next(
-            (
-                key
-                for key in sorted({custom, *presets}, key=len, reverse=True)
-                if key
-                and text.startswith(key)
-                and (len(text) == len(key) or text[len(key)].isspace())
-            ),
-            None,
-        )
-        if name is None:
+        names = sorted({custom, *(key for key in presets if key)}, key=len, reverse=True)
+        # Typed segments exclude the "@nickname(id)" text added by the adapter, and a
+        # nickname may contain spaces.
+        typed = plain_text(event)
+        for text in (
+            self._remove_mention_prefix(self._clean_message(raw)),
+            self._clean_message(typed),
+        ):
+            name = next(
+                (key for key in names if self._command_rest(text, (key,)) is not None),
+                None,
+            )
+            if name is not None:
+                break
+        else:
             return None
         is_custom = name == custom
         if not has_prefix and (is_custom or conf.get("preset_need_prefix", False)):
             return None
         target = mentioned_user(event, self._bot_id(event))
-        # Typed segments exclude the "@nickname(id)" text added by the adapter.
-        typed = plain_text(event)
         extra = typed.partition(name)[2] if name in typed else text[len(name) :]
         extra = extra.strip()
         rounds = ""
         if target or not is_custom:
             words = extra.split()
-            if words and words[-1].isdecimal():
+            # A larger number after a custom prompt, such as a year, belongs to it.
+            if (
+                words
+                and words[-1].isdecimal()
+                and (not is_custom or 1 <= int(words[-1]) <= MAX_ROUNDS)
+            ):
                 rounds = words[-1]
                 extra = extra[: -len(rounds)].strip()
         if not is_custom and (
@@ -1162,6 +1195,12 @@ class ImageGeneratorPlugin(Star):
                 history = await self.chat_history.collect(
                     event, target, self.chat_history.rounds(request["rounds"])
                 )
+                if not history.scanned:
+                    return [
+                        Plain(
+                            "没有读取到群聊记录，请稍后重试；持续出现时请联系管理员检查 OneBot 协议端。"
+                        )
+                    ]
                 if not history.texts:
                     return [
                         Plain(
@@ -1233,12 +1272,10 @@ class ImageGeneratorPlugin(Star):
     def _resolve_file_command(self, raw: str) -> tuple[str, str] | None:
         """Match a file generation command: /生文件, /生成文件 or /文件."""
         text = self._clean_message(raw)
-        if not text:
-            return None
-        lower_text = text.lower()
-        for prefix, target in self._FILE_COMMANDS.items():
-            if lower_text == prefix or lower_text.startswith(prefix + " "):
-                return target, text[len(prefix) :].strip()
+        for command, target in self._FILE_COMMANDS.items():
+            rest = self._command_rest(text, (command,))
+            if rest is not None:
+                return target, rest
         return None
 
     def _resolve_audio_command(self, raw: str) -> str | None:
@@ -1250,11 +1287,7 @@ class ImageGeneratorPlugin(Star):
         Returns:
             The command arguments, or None when this is not an audio command.
         """
-        text = self._clean_message(raw)
-        for prefix in self._AUDIO_COMMANDS:
-            if text == prefix or text.startswith(prefix + " "):
-                return text[len(prefix) :].strip()
-        return None
+        return self._command_rest(self._clean_message(raw), self._AUDIO_COMMANDS)
 
     async def _start_audio_request(self, event, argument: str) -> list[Any]:
         """Require an intent and accept one optional audio type.
@@ -1723,7 +1756,7 @@ class ImageGeneratorPlugin(Star):
                     logger.warning("Could not collect video input: %s", exc)
                     if len(collection["errors"]) < 5:
                         collection["errors"].append(
-                            str(exc)[:160] or "有材料无法读取，请重新发送。"
+                            self._input_error(exc)[:160]
                         )
                 if (
                     self._terminating
@@ -1933,7 +1966,7 @@ class ImageGeneratorPlugin(Star):
         except (VideoError, aiohttp.ClientError, OSError, ValueError, RuntimeError) as exc:
             logger.warning("File generation failed: %s", exc)
             if tool_call:
-                return [Plain(str(exc))]
+                return [Plain(error_text(exc))]
             return [
                 Plain(
                     friendly_generation_error(
@@ -2108,7 +2141,7 @@ class ImageGeneratorPlugin(Star):
         except (VideoError, aiohttp.ClientError, OSError, ValueError) as exc:
             logger.warning("Audio generation failed: %s", exc)
             if tool_call:
-                return [Plain(str(exc))]
+                return [Plain(error_text(exc))]
             return [
                 Plain(
                     friendly_generation_error(
@@ -2211,7 +2244,7 @@ class ImageGeneratorPlugin(Star):
             )
         except (VideoError, ValueError, TypeError) as exc:
             if tool_call:
-                return [Plain(str(exc))]
+                return [Plain(error_text(exc))]
             return [
                 Plain(
                     friendly_generation_error(
@@ -2283,7 +2316,7 @@ class ImageGeneratorPlugin(Star):
             logger.warning("Video generation failed: %s", exc)
             # Task IDs and input validation are actionable even outside debug mode.
             if tool_call:
-                return [Plain(str(exc))]
+                return [Plain(error_text(exc))]
             return [
                 Plain(
                     friendly_generation_error(
@@ -2544,7 +2577,7 @@ class ImageGeneratorPlugin(Star):
             except (VideoError, ValueError, TypeError, OSError) as exc:
                 if self._llm_last_call.get(uid) == claimed_at:
                     self._llm_last_call.pop(uid, None)
-                yield str(exc)
+                yield self._input_error(exc)
                 return
             if self._terminating:
                 yield "视频插件正在重载，请稍后再试。"
@@ -2670,7 +2703,7 @@ class ImageGeneratorPlugin(Star):
             except (VideoError, ValueError, TypeError, OSError) as exc:
                 if self._llm_last_call.get(cooldown_key) == claimed_at:
                     self._llm_last_call.pop(cooldown_key, None)
-                yield str(exc)
+                yield self._input_error(exc)
                 return
             result = await self._generate_file(
                 event, options, files, images, tool_call=True
@@ -2836,7 +2869,7 @@ class ImageGeneratorPlugin(Star):
                 # Nothing was submitted; release the reservation like other tools.
                 if self._llm_last_call.get(cooldown_key) == claimed_at:
                     self._llm_last_call.pop(cooldown_key, None)
-                yield str(exc)
+                yield self._input_error(exc)
                 return
             result = await self._generate_audio(event, options, audios, tool_call=True)
             if result:
@@ -2931,7 +2964,7 @@ class ImageGeneratorPlugin(Star):
             except (ValueError, OSError) as exc:
                 if self._llm_last_call.get(uid) == now:
                     self._llm_last_call.pop(uid, None)
-                yield str(exc)
+                yield self._input_error(exc)
                 return
         if not prompt and images:
             prompt = "请根据参考图片生成一张高质量图片，保留主体特征并自然完成画面。"
@@ -3056,7 +3089,7 @@ class ImageGeneratorPlugin(Star):
         try:
             images = await self._extract_images(event, prompt, preset_name)
         except (ValueError, OSError) as exc:
-            yield event.chain_result([Plain(str(exc))])
+            yield event.chain_result([Plain(self._input_error(exc))])
             return
         result = await self._generate(
             event,

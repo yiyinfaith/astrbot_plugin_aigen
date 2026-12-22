@@ -541,6 +541,8 @@ class OfficeGenerator(ExecutorOwnerMixin):
         from openpyxl import Workbook
         from openpyxl.styles import Alignment, Font, PatternFill
 
+        from ..compat import write_cell_value
+
         wb = Workbook()
 
         # 删除默认sheet
@@ -563,7 +565,8 @@ class OfficeGenerator(ExecutorOwnerMixin):
             for row_idx, row_data in enumerate(sheet_data, 1):
                 cells = row_data if isinstance(row_data, (list, tuple)) else [row_data]
                 for col_idx, cell_value in enumerate(cells, 1):
-                    cell = ws.cell(row=row_idx, column=col_idx, value=cell_value)
+                    cell = ws.cell(row=row_idx, column=col_idx)
+                    write_cell_value(cell, cell_value)
 
                     # 第一行加粗
                     if row_idx == 1:

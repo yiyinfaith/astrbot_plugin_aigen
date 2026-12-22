@@ -3,6 +3,8 @@ import ipaddress
 import json
 import re
 import socket
+from contextlib import asynccontextmanager
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -12,6 +14,11 @@ import aiohttp.abc
 _API_VERSION_SEGMENT = re.compile(r"^v\d+(?:(?:alpha|beta)\d*)?$", re.IGNORECASE)
 MAX_IMAGE_BYTES = 100 * 1024 * 1024
 MAX_API_RESPONSE_BYTES = 150 * 1024 * 1024
+
+
+def stream_lines(text: str) -> list[str]:
+    """Split an SSE body at line ends only; ``splitlines`` also breaks at U+2028 inside JSON."""
+    return re.split(r"\r\n|\n|\r", text)
 
 
 def concise_error_detail(value: Any, limit: int = 220, _depth: int = 0) -> str:
@@ -69,9 +76,20 @@ def concise_error_detail(value: Any, limit: int = 220, _depth: int = 0) -> str:
     return text
 
 
+def error_text(error: Any) -> str:
+    """Describe an error in words; timeouts and some network errors carry no text."""
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+        return "等待接口响应超时，上游可能仍在处理并计费；请先核对上游记录，不要立即重复提交。"
+    if isinstance(error, BaseException):
+        return str(error).strip() or type(error).__name__
+    return str(error or "")
+
+
 def friendly_generation_error(kind: str, error: Any, guidance: str) -> str:
     """Keep a useful error detail and append one actionable next step."""
-    detail = concise_error_detail(error)
+    detail = concise_error_detail(
+        error_text(error) if isinstance(error, BaseException) else error
+    )
     message = f"{kind}生成未能继续：{detail or '接口未提供具体原因。'}"
     if guidance:
         message += "\n" + guidance
@@ -153,6 +171,52 @@ def is_public_ip(value: str) -> bool:
     return address.is_global and not address.is_multicast
 
 
+# Clash, sing-box and similar tools answer DNS queries with addresses from this
+# range and connect to the real host themselves.
+_FAKE_IP_RANGE = ipaddress.ip_network("198.18.0.0/15")
+_LAN_SUFFIXES = (".lan", ".home", ".corp", ".intranet", ".home.arpa")
+_FAKE_IPV6_RANGE = ipaddress.ip_network("fc00::/7")
+
+
+_fake_ip_state = {"until": 0.0, "active": False}
+
+
+async def _fake_ip_dns() -> bool:
+    """Return whether this host's DNS hands out fake addresses, checked every 10 minutes.
+
+    Elsewhere the range may hold real internal services, so it is not public by itself.
+    """
+    if monotonic() >= _fake_ip_state["until"]:
+        keep = 600
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo("example.com", 443)
+            active = any(ipaddress.ip_address(info[4][0]) in _FAKE_IP_RANGE for info in infos)
+        except (OSError, ValueError):
+            keep, active = 5, bool(_fake_ip_state["active"])
+        _fake_ip_state.update(until=monotonic() + keep, active=active)
+    return bool(_fake_ip_state["active"])
+
+
+async def _public_addresses(values: list[str], *, proxied: bool = False) -> list[str]:
+    """Keep the addresses of a hostname that are safe to connect to.
+
+    With fake-IP DNS the tool behind it connects to the real host, so its addresses
+    count as public. Its private IPv6 ones do not if a proxy might use them itself.
+    """
+
+    def within(value: str, network) -> bool:
+        return ipaddress.ip_address(value.split("%", 1)[0]) in network
+
+    fake = any(within(value, _FAKE_IP_RANGE) for value in values) and await _fake_ip_dns()
+    return [
+        value
+        for value in values
+        if is_public_ip(value)
+        or (fake and within(value, _FAKE_IP_RANGE))
+        or (fake and not proxied and within(value, _FAKE_IPV6_RANGE))
+    ]
+
+
 class UnsafeUrlError(ValueError):
     """Raised when a URL resolves to a local, private, or disallowed address."""
 
@@ -212,11 +276,72 @@ def ensure_safe_artifact_url(url: str, allowed_host: str = "") -> bool:
     return False
 
 
-async def ensure_public_url(url: str) -> None:
+async def check_artifact_url(
+    url: str, base_url: str = "", *, strict: bool = False, proxied: bool = False
+) -> None:
+    """Validate an artifact URL, including the addresses its hostname resolves to.
+
+    Images, audio and video are only delivered when their content is valid media,
+    and self-hosted gateways often serve them from a private storage name, so for
+    those only the bot host itself is off limits. A link the model wrote in its
+    answer may point anywhere and the file may hold anything: ``strict`` admits
+    public addresses only, plus the exact API service.
+
+    Args:
+        url: The artifact URL or a redirect target.
+        base_url: The configured API address.
+        strict: Reject every private address and other services on the API host.
+        proxied: The request goes through a proxy, which resolves the name itself.
+            Strict checks still look at the local result, because the proxy may run
+            on the same network.
+
+    Raises:
+        UnsafeUrlError: If the URL is not allowed.
+        aiohttp.ClientError: If a media host resolves to the bot host itself.
+    """
+
+    def port(value) -> int:
+        return value.port or (443 if value.scheme == "https" else 80)
+
+    parts, base = urlsplit(str(url or "")), urlsplit(str(base_url or ""))
+    if ensure_safe_artifact_url(url, base.hostname or ""):
+        if not strict or port(parts) == port(base):
+            return
+        ensure_safe_artifact_url(url)
+    if proxied and not strict:
+        return
+    host = (parts.hostname or "").lower().rstrip(".")
+    if strict and (("." not in host and ":" not in host) or host.endswith(_LAN_SUFFIXES)):
+        # A proxy may know such a name even if this host does not.
+        raise UnsafeUrlError("出于安全考虑，拒绝访问指向内网主机名的产物链接。")
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            parts.hostname, port(parts), type=socket.SOCK_STREAM
+        )
+    except (OSError, UnicodeError) as exc:
+        if strict and proxied:
+            # Possibly an internal name that only the proxy's network knows.
+            raise UnsafeUrlError("产物链接的域名无法解析，未自动下载。") from exc
+        return  # The download itself reports an unknown host.
+    addresses = [str(info[4][0]) for info in infos]
+    if strict:
+        if await _public_addresses(addresses, proxied=proxied) != addresses:
+            raise UnsafeUrlError("出于安全考虑，拒绝访问指向本机或内网地址的产物链接。")
+        return
+    parsed = [ipaddress.ip_address(value.split("%", 1)[0]) for value in addresses]
+    parsed = [getattr(value, "ipv4_mapped", None) or value for value in parsed]
+    if any(value.is_loopback or value.is_link_local or value.is_unspecified for value in parsed):
+        # Filtering DNS servers answer blocked public names like this, too. The result
+        # exists, so this is a failed download that still offers its public link.
+        raise aiohttp.ClientError("产物域名在服务器上解析到了本机地址，无法下载")
+
+
+async def ensure_public_url(url: str, *, proxied: bool = False) -> None:
     """Reject user-supplied URLs that point at the bot host or a private network.
 
     Args:
         url: An HTTP(S) URL taken from untrusted message text.
+        proxied: The request goes through a proxy.
 
     Raises:
         UnsafeUrlError: If the scheme is unsupported or any resolved address is private.
@@ -227,7 +352,7 @@ async def ensure_public_url(url: str) -> None:
         raise UnsafeUrlError("图片链接必须是 http(s) 公网地址。")
     try:
         ipaddress.ip_address(host)
-        addresses = [host]
+        public = is_public_ip(host)
     except ValueError:
         try:
             infos = await asyncio.get_running_loop().getaddrinfo(
@@ -235,8 +360,11 @@ async def ensure_public_url(url: str) -> None:
             )
         except OSError as exc:
             raise UnsafeUrlError("图片链接的域名无法解析。") from exc
-        addresses = [info[4][0] for info in infos]
-    if not addresses or not all(is_public_ip(address) for address in addresses):
+        addresses = [str(info[4][0]) for info in infos]
+        public = bool(addresses) and (
+            await _public_addresses(addresses, proxied=proxied) == addresses
+        )
+    if not public:
         raise UnsafeUrlError("出于安全考虑，不读取指向本机或内网地址的图片链接。")
 
 
@@ -247,17 +375,39 @@ class PublicResolver(aiohttp.abc.AbstractResolver):
         self._resolver = aiohttp.DefaultResolver()
 
     async def resolve(self, host, port=0, family=socket.AF_INET):
-        records = [
-            record
-            for record in await self._resolver.resolve(host, port, family)
-            if is_public_ip(record["host"])
-        ]
+        records = await self._resolver.resolve(host, port, family)
+        allowed = await _public_addresses([record["host"] for record in records])
+        records = [record for record in records if record["host"] in allowed]
         if not records:
             raise UnsafeUrlError("出于安全考虑，不读取指向本机或内网地址的图片链接。")
         return records
 
     async def close(self):
         await self._resolver.close()
+
+
+@asynccontextmanager
+async def artifact_session(
+    session: aiohttp.ClientSession,
+    url: str,
+    base_url: str = "",
+    *,
+    strict: bool = False,
+    proxied: bool = False,
+):
+    """Check an artifact URL and yield the session that may request it.
+
+    A strict direct download uses a session that filters the resolved addresses, so
+    a name cannot point elsewhere between the check and the connection.
+    """
+    await check_artifact_url(url, base_url, strict=strict, proxied=proxied)
+    api_host = (urlsplit(str(base_url or "")).hostname or "").lower()
+    if not strict or proxied or (urlsplit(url).hostname or "").lower() == api_host:
+        yield session
+        return
+    connector = aiohttp.TCPConnector(resolver=PublicResolver())
+    async with aiohttp.ClientSession(connector=connector) as public:
+        yield public
 
 
 def norm_id(raw_id: Any) -> str:

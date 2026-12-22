@@ -1,6 +1,5 @@
 """Request contracts, sparse settings, deadlines and group ownership."""
 
-import asyncio
 import importlib
 import json
 import unittest

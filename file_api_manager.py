@@ -29,10 +29,11 @@ from .file_router import (
 )
 from .utils import (
     UnsafeUrlError,
+    artifact_session,
     concise_error_detail,
-    ensure_safe_artifact_url,
     read_api_response,
     redact_url_for_log,
+    stream_lines,
 )
 from .video_api_manager import VideoApiManager, VideoHttpError
 from .video_router import VideoError
@@ -324,6 +325,27 @@ def _detect_image_mime(raw: bytes) -> str:
     return "image/png"
 
 
+def _upstream_error(error: Any, secret: str = "") -> str:
+    """Describe the ``error`` field of a response, or "" for an empty placeholder.
+
+    The secret is removed first, because the description is shortened.
+    """
+    if secret and error:
+        error = json.loads(
+            json.dumps(error, ensure_ascii=False).replace(
+                json.dumps(secret, ensure_ascii=False)[1:-1], "[redacted]"
+            )
+        )
+    if isinstance(error, dict):
+        if str(error.get("code")).lower() in {"0", "200", "ok", "success"} or not any(
+            error.values()
+        ):
+            return ""
+    elif not error or not str(error).strip():
+        return ""
+    return concise_error_detail(error) or "接口未提供具体原因。"
+
+
 class FileApiManager(VideoApiManager):
     """Run file generation/processing via model built-in tools or local Office/PDF tools."""
 
@@ -502,7 +524,7 @@ class FileApiManager(VideoApiManager):
             content_type = str(response.headers.get("Content-Type") or "").lower()
             stripped = raw_text.lstrip()
             if "text/event-stream" in content_type or stripped.startswith(("data:", "event:")):
-                return self._parse_sse_response(mode, raw_text)
+                return self._parse_sse_response(mode, raw_text, key)
             try:
                 data = json.loads(raw_text)
             except ValueError as exc:
@@ -512,13 +534,16 @@ class FileApiManager(VideoApiManager):
                 ) from exc
             if not isinstance(data, dict):
                 raise VideoError(f"{self.label}接口返回格式异常（非 JSON 对象）。")
+            if reason := _upstream_error(data.get("error"), key):
+                # Some gateways report failures with HTTP 200.
+                raise VideoError(f"{self.label}接口返回错误：{reason}")
             return data
 
     @staticmethod
-    def _parse_sse_response(mode: str, raw_text: str) -> dict[str, Any]:
+    def _parse_sse_response(mode: str, raw_text: str, secret: str = "") -> dict[str, Any]:
         """Reassemble OpenAI Chat / Responses / Gemini SSE stream into one JSON payload."""
         chunks: list[dict[str, Any]] = []
-        for line in raw_text.splitlines():
+        for line in stream_lines(raw_text):
             line = line.strip()
             if not line.startswith("data:"):
                 continue
@@ -533,25 +558,38 @@ class FileApiManager(VideoApiManager):
                 chunks.append(obj)
         if not chunks:
             raise VideoError("流式响应未返回有效内容。")
+        for obj in chunks:
+            # A failure after the first delta must not pass as a short answer.
+            err = obj.get("error")
+            failed = obj.get("type") in {"error", "response.failed"}
+            if failed:
+                err = err or (obj.get("response") or {}).get("error") or obj
+            reason = _upstream_error(err, secret)
+            if reason or failed:
+                reason = reason or "接口未提供具体原因。"
+                raise VideoError(f"流式接口返回错误：{reason}")
 
         if mode == "openai_response":
             delta_texts: list[str] = []
+            finished: dict[int, dict[str, Any]] = {}
+            response: dict[str, Any] = {}
             for obj in chunks:
                 etype = str(obj.get("type") or "")
                 if etype == "response.output_text.delta" and isinstance(obj.get("delta"), str):
                     delta_texts.append(obj["delta"])
-                elif etype in {"error", "response.failed"}:
-                    err = obj.get("error") or (obj.get("response") or {}).get("error") or obj
-                    raise VideoError(f"流式接口返回错误：{concise_error_detail(err)}")
-            for obj in reversed(chunks):
-                if isinstance(obj.get("response"), dict) and obj.get("type") in {
-                    "response.completed",
-                    "response.incomplete",
-                }:
-                    return obj["response"]
+                elif etype == "response.output_item.done" and isinstance(obj.get("item"), dict):
+                    index = obj.get("output_index")
+                    finished[index if type(index) is int else len(finished)] = obj["item"]
+                elif etype in {"response.completed", "response.incomplete"} and isinstance(
+                    obj.get("response"), dict
+                ):
+                    response = dict(obj["response"])
+            # Some gateways send the final event without the items streamed before it.
+            if not response.get("output") and finished:
+                response["output"] = [finished[index] for index in sorted(finished)]
             if delta_texts:
-                return {"output_text": "".join(delta_texts)}
-            return chunks[-1]
+                response["output_text"] = response.get("output_text") or "".join(delta_texts)
+            return response or chunks[-1]
 
         if mode == "gemini_official":
             parts: list[dict[str, Any]] = []
@@ -872,7 +910,8 @@ class FileApiManager(VideoApiManager):
         mode = effective.get("interface_mode", "openai_chat")
         text_chunks: list[str] = []
         inline_items: list[tuple[str, str, bytes]] = []  # (name, mime, raw_bytes)
-        remote_items: list[tuple[str, str]] = []  # (hint_name, url)
+        # (hint_name, url, link was written by the model)
+        remote_items: list[tuple[str, str, bool]] = []
 
         def collect_file_dict(obj: dict[str, Any]) -> None:
             if not isinstance(obj, dict):
@@ -896,7 +935,7 @@ class FileApiManager(VideoApiManager):
             for url_key in ("url", "file_url", "download_url", "fileUri"):
                 val = obj.get(url_key)
                 if isinstance(val, str) and val.startswith(("http://", "https://")):
-                    remote_items.append((name, val))
+                    remote_items.append((name, val, False))
                     return
                 if isinstance(val, str) and val.startswith("data:"):
                     decoded = self._decode_inline_data(val, mime)
@@ -934,7 +973,8 @@ class FileApiManager(VideoApiManager):
                         if part.get("type") in {"file", "output_file", "output_image"}:
                             collect_file_dict(part)
                         for ann in part.get("annotations") or []:
-                            if isinstance(ann, dict):
+                            # url_citation points at a web page the model quoted.
+                            if isinstance(ann, dict) and ann.get("type") != "url_citation":
                                 collect_file_dict(ann)
             # The convenience field repeats the message text when both are present.
             if not any(text_chunks) and isinstance(data.get("output_text"), str):
@@ -991,7 +1031,7 @@ class FileApiManager(VideoApiManager):
             elif href.startswith(("http://", "https://")) and self._looks_like_artifact_url(
                 href, label
             ):
-                remote_items.append((label, href))
+                remote_items.append((label, href, True))
 
         for match in _DATA_URL_RE.finditer(full_text):
             raw_data_url = match.group(0)
@@ -1041,13 +1081,15 @@ class FileApiManager(VideoApiManager):
             await asyncio.to_thread(path.write_bytes, raw)
             saved_paths.append(path)
 
-        for idx, (hint_name, remote_url) in enumerate(remote_items, len(inline_items) + 1):
+        for idx, (hint_name, remote_url, from_text) in enumerate(
+            remote_items, len(inline_items) + 1
+        ):
             if remote_url in seen_urls:
                 continue
             seen_urls.add(remote_url)
             try:
                 downloaded = await self._download_artifact(
-                    remote_url, effective, max_bytes=max_bytes
+                    remote_url, effective, max_bytes=max_bytes, strict=from_text
                 )
             except UnsafeUrlError:
                 continue
@@ -1109,20 +1151,21 @@ class FileApiManager(VideoApiManager):
         return False
 
     async def _download_artifact(
-        self, url: str, effective: dict, *, max_bytes: int
+        self, url: str, effective: dict, *, max_bytes: int, strict: bool = True
     ) -> tuple[bytes, str] | None:
         timeout_sec = max(15, int(effective.get("timeout", 120) or 120))
-        base_host = (urlsplit(str(effective.get("base_url") or "")).hostname or "").lower()
+        base_url = str(effective.get("base_url") or "")
         use_proxy = effective.get("proxy_url") if effective.get("use_proxy") else None
         session = await self._get_session()
 
         for attempt in range(MEDIA_ATTEMPTS):
             try:
                 current = url
-                ensure_safe_artifact_url(current, base_host)
                 for _hop in range(6):
                     hop_proxy = self._get_request_proxy(current, use_proxy)
-                    async with session.get(
+                    async with artifact_session(
+                        session, current, base_url, strict=strict, proxied=bool(hop_proxy)
+                    ) as checked, checked.get(
                         current,
                         proxy=hop_proxy,
                         allow_redirects=False,
@@ -1133,7 +1176,6 @@ class FileApiManager(VideoApiManager):
                             if not loc:
                                 raise aiohttp.ClientError("重定向缺少 Location")
                             current = urljoin(current, loc)
-                            ensure_safe_artifact_url(current, base_host)
                             continue
                         if resp.status >= 400:
                             raise aiohttp.ClientError(f"HTTP {resp.status}")
@@ -1191,7 +1233,7 @@ class FileApiManager(VideoApiManager):
         mode = effective.get("interface_mode", "openai_chat")
         max_turns = max(1, min(30, int(effective.get("max_tool_turns", 12) or 12)))
         acc = _UsageAccumulator()
-        final_text = ""
+        final_text: str | None = ""
 
         try:
             system_prompt = toolbox.build_system_prompt(
@@ -1217,6 +1259,16 @@ class FileApiManager(VideoApiManager):
                 )
 
             outputs = [p for p in toolbox.exported_paths if p.is_file()]
+            if final_text is None:
+                if not outputs:
+                    track(state="failed")
+                    raise VideoError(
+                        f"已达到工具调用轮数上限（{max_turns} 轮），仍未生成文件。"
+                        "请简化需求或拆成多次处理；管理员可在「生文件设置」中调大上限。"
+                    )
+                final_text = (
+                    f"已达到工具调用轮数上限（{max_turns} 轮），处理提前结束，文件内容可能不完整，请检查。"
+                )
             previews = await toolbox.generate_previews(outputs) if outputs else []
             if not outputs and not final_text.strip():
                 track(state="failed")
@@ -1247,7 +1299,8 @@ class FileApiManager(VideoApiManager):
         toolbox: FileLocalToolbox,
         max_turns: int,
         acc: _UsageAccumulator,
-    ) -> str:
+    ) -> str | None:
+        """Return the closing text, or None if the model was still calling tools."""
         if images:
             user_content: Any = [{"type": "text", "text": user_prompt}]
             for img in images:
@@ -1278,7 +1331,8 @@ class FileApiManager(VideoApiManager):
             for t in schemas
         ]
         last_text = ""
-        for _turn in range(max_turns):
+        for turn in range(max_turns):
+            toolbox.turns_left = max_turns - turn - 1
             body: dict[str, Any] = {
                 "model": effective["model"],
                 "messages": messages,
@@ -1297,7 +1351,7 @@ class FileApiManager(VideoApiManager):
             acc.add_response(data)
             choices = data.get("choices") or []
             if not choices:
-                break
+                return last_text
             msg = choices[0].get("message") or {}
             content = msg.get("content")
             if isinstance(content, str) and content.strip():
@@ -1370,7 +1424,7 @@ class FileApiManager(VideoApiManager):
                         "content": tool_out,
                     }
                 )
-        return last_text
+        return None
 
     async def _loop_openai_responses_tools(
         self,
@@ -1384,7 +1438,8 @@ class FileApiManager(VideoApiManager):
         toolbox: FileLocalToolbox,
         max_turns: int,
         acc: _UsageAccumulator,
-    ) -> str:
+    ) -> str | None:
+        """Return the closing text, or None if the model was still calling tools."""
         user_parts: list[dict[str, Any]] = [{"type": "input_text", "text": user_prompt}]
         for img in images:
             mime = _detect_image_mime(img)
@@ -1405,7 +1460,8 @@ class FileApiManager(VideoApiManager):
             for t in schemas
         ]
         last_text = ""
-        for _turn in range(max_turns):
+        for turn in range(max_turns):
+            toolbox.turns_left = max_turns - turn - 1
             body: dict[str, Any] = {
                 "model": effective["model"],
                 "instructions": system_prompt,
@@ -1439,6 +1495,8 @@ class FileApiManager(VideoApiManager):
                     for part in item.get("content") or []:
                         if isinstance(part, dict) and isinstance(part.get("text"), str):
                             turn_texts.append(part["text"])
+            if not turn_texts and isinstance(data.get("output_text"), str):
+                turn_texts.append(data["output_text"])
             if turn_texts:
                 joined = "".join(turn_texts).strip()
                 if joined:
@@ -1476,7 +1534,7 @@ class FileApiManager(VideoApiManager):
                         "output": tool_out,
                     }
                 )
-        return last_text
+        return None
 
     async def _loop_gemini_tools(
         self,
@@ -1490,7 +1548,8 @@ class FileApiManager(VideoApiManager):
         toolbox: FileLocalToolbox,
         max_turns: int,
         acc: _UsageAccumulator,
-    ) -> str:
+    ) -> str | None:
+        """Return the closing text, or None if the model was still calling tools."""
         first_parts: list[dict[str, Any]] = [{"text": user_prompt}]
         for img in images:
             first_parts.append(
@@ -1513,7 +1572,8 @@ class FileApiManager(VideoApiManager):
                 decl["parameters"] = params
             declarations.append(decl)
         last_text = ""
-        for _turn in range(max_turns):
+        for turn in range(max_turns):
+            toolbox.turns_left = max_turns - turn - 1
             body: dict[str, Any] = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": contents,
@@ -1533,7 +1593,7 @@ class FileApiManager(VideoApiManager):
             acc.add_response(data)
             cands = data.get("candidates") or []
             if not cands:
-                break
+                return last_text
             model_parts = (cands[0].get("content") or {}).get("parts") or []
             calls = []
             turn_texts: list[str] = []
@@ -1569,4 +1629,4 @@ class FileApiManager(VideoApiManager):
                     func_resp["id"] = fc["id"]
                 resp_parts.append({"functionResponse": func_resp})
             contents.append({"role": "user", "parts": resp_parts})
-        return last_text
+        return None

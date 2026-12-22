@@ -62,19 +62,21 @@ def plain_text(event) -> str:
 def mentioned_user(event, bot_id: str) -> str:
     """Return the first mentioned member.
 
-    A leading @bot only wakes the bot. The bot itself is the target when it is
-    mentioned after other content and nobody else is.
+    @bot in front of the command only wakes the bot, also after a quoted message.
+    The bot itself is the target when it is mentioned after the command text and
+    nobody else is.
     """
-    users = [
-        (index, str(getattr(segment, "qq", "") or ""))
-        for index, segment in enumerate(event.get_messages())
-        if type(segment).__name__ == "At"
-    ]
-    users = [(index, qq) for index, qq in users if qq.isdigit()]
-    others = [qq for _, qq in users if qq != bot_id]
-    if others:
-        return others[0]
-    return next((qq for index, qq in users if index), "")
+    text_seen = bot_mentioned = False
+    for segment in event.get_messages():
+        kind = type(segment).__name__
+        if kind == "Plain":
+            text_seen = text_seen or bool(str(getattr(segment, "text", "") or "").strip())
+        elif kind == "At":
+            qq = str(getattr(segment, "qq", "") or "")
+            if qq.isdigit() and qq != bot_id:
+                return qq
+            bot_mentioned = bot_mentioned or (text_seen and qq == bot_id)
+    return bot_id if bot_mentioned else ""
 
 
 def supports_history(event) -> bool:
@@ -186,9 +188,9 @@ class ChatHistory:
 
     @staticmethod
     def rounds(requested: str = "") -> int:
-        """Use a valid per-message round count, otherwise the default one."""
-        if requested.isdecimal() and 1 <= int(requested) <= MAX_ROUNDS:
-            return int(requested)
+        """Use the per-message round count within the limit, otherwise the default one."""
+        if requested.isdecimal() and int(requested) >= 1:
+            return min(int(requested), MAX_ROUNDS)
         return DEFAULT_ROUNDS
 
     async def collect(self, event, user_id: str, rounds: int) -> HistoryResult:
@@ -224,6 +226,9 @@ class ChatHistory:
                             "读取群聊记录失败，请稍后重试或联系管理员检查 OneBot 协议端。"
                         ) from exc
                     break
+            if not scan.seen:
+                # An empty first page is usually a server hiccup; ask again next time.
+                self._groups.pop((bot_id, str(event.get_group_id())), None)
             return HistoryResult(
                 list(scan.users.get(user_id, ()))[-limit:], len(scan.seen), timed_out
             )

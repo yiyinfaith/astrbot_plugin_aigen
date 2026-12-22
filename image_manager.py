@@ -76,7 +76,7 @@ class ImageManager:
                     current = url
                     for _hop in range(6):
                         try:
-                            await ensure_public_url(current)
+                            await ensure_public_url(current, proxied=bool(self.proxy))
                         except ValueError as exc:
                             state["rejected"] = str(exc)
                             return None

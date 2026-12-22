@@ -594,6 +594,7 @@ def extract_excel_sheets(
                         )
                     )
                     break
+                worksheet.reset_dimensions()  # Some exporters store a wrong size.
                 extracted_sheets.append(
                     ExtractedExcelSheet(
                         name=worksheet.title,
@@ -867,6 +868,25 @@ def _extract_ppt_shape_texts(shapes) -> Generator[str, None, None]:
             yield from _extract_ppt_shape_texts(shape.shapes)
 
 
+def _extract_com_shape_texts(shapes) -> Generator[str, None, None]:
+    """Read text, tables and groups through PowerPoint's object model."""
+    group_type = 6  # msoGroup
+    for shape in shapes:
+        if shape.Type == group_type:
+            yield from _extract_com_shape_texts(shape.GroupItems)
+        elif shape.HasTable:
+            table = shape.Table
+            for row in range(1, table.Rows.Count + 1):
+                text = "\t".join(
+                    table.Cell(row, column).Shape.TextFrame.TextRange.Text
+                    for column in range(1, table.Columns.Count + 1)
+                )
+                if text.strip():
+                    yield text
+        elif shape.HasTextFrame and shape.TextFrame.HasText:
+            yield shape.TextFrame.TextRange.Text
+
+
 def _extract_ppt_text_win32com(file_path: Path) -> str | None:
     """使用 win32com 提取 .ppt 文件文本（仅 Windows）"""
     if not _WIN32COM_AVAILABLE:
@@ -886,11 +906,7 @@ def _extract_ppt_text_win32com(file_path: Path) -> str | None:
             try:
                 texts = []
                 for slide in ppt.Slides:
-                    for shape in slide.Shapes:
-                        if shape.HasTextFrame:
-                            text_frame = shape.TextFrame
-                            if text_frame.HasText:
-                                texts.append(text_frame.TextRange.Text)
+                    texts.extend(_extract_com_shape_texts(slide.Shapes))
                 return "\n".join(texts) if texts else None
             finally:
                 with suppress(Exception):

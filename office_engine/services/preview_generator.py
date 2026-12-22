@@ -8,6 +8,7 @@ from pathlib import Path
 
 from astrbot.api import logger
 
+from ..compat import import_pymupdf
 from ..constants import ALL_OFFICE_SUFFIXES, PDF_SUFFIX
 
 
@@ -57,7 +58,7 @@ class PreviewGenerator:
     def _generate_from_pdf(self, pdf_path: Path, output_path: Path) -> Path | None:
         """从 PDF 生成预览图"""
         try:
-            import fitz
+            fitz = import_pymupdf()
         except ImportError:
             logger.warning("[预览生成] PyMuPDF (fitz) 未安装，无法生成预览图")
             return None

@@ -19,6 +19,7 @@ from astrbot.api import logger
 from .billing_expression import TOKENS, PricingExpression
 from .billing_expression import BillingExpressionError as BillingError
 from .config_manager import audio_voice
+from .utils import stream_lines
 
 SCALE = Decimal(1_000_000)
 LIMIT = 10**15
@@ -1023,7 +1024,7 @@ def track(*, state: str = "", payload=None, raw: str = "", status: int = 0):
         try:
             usage.response(json.loads(raw))
         except (ValueError, TypeError):
-            for line in raw.splitlines():
+            for line in stream_lines(raw):
                 if line.startswith("data:"):
                     try:
                         usage.response(json.loads(line[5:].strip()))

@@ -2224,10 +2224,10 @@
                 "hint": "本地工具模式下的 Excel 工作簿与脚本配置。",
                 "items": {
                     "allow_local_excel_script": {
-                        "description": "允许执行受控 Excel Python 脚本",
+                        "description": "允许运行模型编写的 Excel 脚本",
                         "type": "bool",
                         "default": false,
-                        "hint": "开启后允许本地工具模式运行隔离的 openpyxl/pandas 脚本处理复杂表格与图表；仅建议在可信环境开启。"
+                        "hint": "开启后，模型可以编写并运行 openpyxl/pandas 脚本来处理复杂表格和图表。脚本在独立进程中运行，但拥有与 AstrBot 相同的文件和网络权限，请仅在所有使用者都可信时开启。默认关闭。"
                     }
                 },
                 "condition": {

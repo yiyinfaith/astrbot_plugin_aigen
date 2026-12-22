@@ -51,7 +51,7 @@ OFFICE_CONVERTIBLE_TO_PDF = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}
 PDF_CONVERTIBLE_TARGETS = {"word", "excel", "ppt"}
 
 _SIMPLE_CONVERT_RE = re.compile(
-    r"^(?:请|帮我|帮忙)?(?:直接)?(?:转换?|转为|转成|导出为?|输出为?)?\s*"
+    r"^(?:请|帮我|帮忙)?(?:直接)?(?:转换?(?:为|成)?|导出(?:为|成)?|输出(?:为|成)?)?\s*"
     r"(?:pdf|word|docx|excel|xlsx|ppt|pptx)(?:\s*文件|\s*文档|\s*表格|\s*格式)?[。！!？?]?$",
     re.IGNORECASE,
 )

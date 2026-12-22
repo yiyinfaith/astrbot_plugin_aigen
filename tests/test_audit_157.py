@@ -1,14 +1,12 @@
 """Regressions fixed in v1.5.7."""
 
 import importlib
-import io
 import os
 import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 import test_video_plugin as behavior
 

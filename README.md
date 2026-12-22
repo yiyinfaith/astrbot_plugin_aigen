@@ -123,14 +123,14 @@ AstrBot 的生文字、生图、生视频、生音频、生文件插件：按输
   - **本地工具（`local`）**：由配置的模型通过多轮 Function Calling 调用内置本地引擎（Node 结构化 Word/PPT 渲染器、`python-docx`、`openpyxl`、`python-pptx`、LibreOffice Office→PDF、`pdf2docx` / `pdfplumber` / `PyMuPDF` PDF→Office 与首页预览图）；仅上传文档且仅做纯格式互转时直接本地零 Token 执行。
 - **依赖与 PDF 系统环境安装**：
   - **Python 依赖自动安装**：`python-docx`、`openpyxl`、`python-pptx`、`xlrd`、`pandas`、`pdfplumber`、`pdf2docx`、`pymupdf`（以及 Windows 下的 `docx2pdf` / `pywin32`）均已写入 `requirements.txt`，安装或更新插件时由 AstrBot 自动安装，无需手动 `pip install`。
-  - **系统级软件（本地 Office → PDF 与首页预览必需）**：PDF 读取、PDF → Word/Excel 无需额外系统软件；若在**本地工具模式（`local`）**下使用 **Office → PDF** 或 **Office 首页预览图**，需在宿主机/容器安装 **LibreOffice**（使用 `builtin` 模式且未开启首页预览图时可跳过）：
+  - **系统级软件（本地 Office → PDF 与首页预览必需）**：PDF 读取、PDF → Word/Excel 无需额外系统软件；旧格式中 `.xls` 可以直接读取，`.doc`、`.ppt` 需要 LibreOffice；若在**本地工具模式（`local`）**下使用 **Office → PDF** 或 **Office 首页预览图**，需在宿主机/容器安装 **LibreOffice**（使用 `builtin` 模式且未开启首页预览图时可跳过）：
     - **Linux / Docker（Debian / Ubuntu）**：
       ```bash
       apt-get update && apt-get install -y libreoffice-writer libreoffice-calc libreoffice-impress fonts-noto-cjk
       ```
     - **Windows**：安装 [LibreOffice](https://www.libreoffice.org/)，或本机已安装 Microsoft Office（插件已自动通过 `requirements.txt` 安装 `docx2pdf` / `pywin32` 对接）。
     - **macOS**：`brew install --cask libreoffice`。
-  - **可选增强（Node 结构化 Word/PPT 渲染器）**：若宿主机已安装 Node.js，可在 `office_engine/word_renderer_js` 目录执行 `npm ci && npm run build` 启用更精美的 Word/PPT 排版；未构建时自动降级为 Python 原生渲染，不影响正常生成。
+  - **可选增强（Node 结构化 Word/PPT 渲染器）**：若宿主机已安装 Node.js，可在 `office_engine/word_renderer_js` 目录执行 `npm ci && npm run build` 启用更精美的 Word/PPT 排版；未构建时使用 Python 渲染，内容完整，排版相对简单。
 - **WebUI 模型定价**：生文件使用独立的接口与模型配置，可在 **管理中心 → 模型定价** 中按模型 ID 配置按 Token（`p * x + c * y`）或按次（`fixed(...)`）价格，以及 `input_files` 输入文件数量范围。
 
 ## 配置教程
@@ -194,7 +194,7 @@ AstrBot 的生文字、生图、生视频、生音频、生文件插件：按输
 | 生文件 | `max_file_size_mb` | 20 | 单个文件大小上限（MB） |
 | 生文件 | `max_tool_turns` | 12 | 单次任务最多调用本地工具的轮数，1–30（本地工具模式） |
 | 生文件 | `default_font_name`、`enable_docx_image_review` | `Microsoft YaHei`、关 | Word 默认字体；读取 Word 时提取内嵌图片供模型检查（本地工具模式） |
-| 生文件 | `allow_local_excel_script` | 关 | 允许运行隔离的 Excel Python 脚本，仅建议在可信环境开启（本地工具模式） |
+| 生文件 | `allow_local_excel_script` | 关 | 允许运行模型编写的 Excel Python 脚本。脚本拥有与 AstrBot 相同的文件和网络权限，请仅在所有使用者都可信时开启（本地工具模式） |
 
 生视频和生音频关闭 `auto_route` 后，所有输入使用同一个 `model`。
 

@@ -181,6 +181,7 @@ def plugin_class():
             name: getattr(chat_history, name)
             for name in (
                 "ChatHistory",
+                "MAX_ROUNDS",
                 "build_material",
                 "member_profile",
                 "mentioned_user",
@@ -231,6 +232,7 @@ def plugin_class():
         "norm_id": utils.norm_id,
         "match_keyword_in_text": utils.match_keyword_in_text,
         "extract_image_urls_from_text": utils.extract_image_urls_from_text,
+        "error_text": utils.error_text,
         "friendly_generation_error": utils.friendly_generation_error,
         "allows": model_capability_helpers.allows,
         "has_range": model_capability_helpers.has_range,

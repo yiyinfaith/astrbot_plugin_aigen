@@ -26,8 +26,9 @@ from .utils import (
     MAX_IMAGE_BYTES,
     UnsafeUrlError,
     concise_error_detail,
-    ensure_safe_artifact_url,
+    check_artifact_url,
     read_api_response,
+    stream_lines,
 )
 from .video_router import (
     InvalidMediaError,
@@ -1090,7 +1091,7 @@ class VideoApiManager(ApiManager):
             try:
                 if "text/event-stream" in resp.headers.get("Content-Type", "").lower():
                     messages = []
-                    for line in text.splitlines():
+                    for line in stream_lines(text):
                         stripped = line.strip()
                         if not stripped.startswith("data:"):
                             continue
@@ -1330,10 +1331,10 @@ class VideoApiManager(ApiManager):
         timeout = self.download_timeout
         attempts = MEDIA_ATTEMPTS
         max_size = self.max_download_mb * 1024 * 1024
+        too_large = f"视频超过 {self.max_download_mb} MB 的下载上限，请从上游取回原视频"
         # Public artifact URLs never receive the API key, even on the same host.
         # Authorization is reserved for the OpenAI ownership-checked /content URL.
         b = urlsplit(base)
-        base_host = (b.hostname or "").lower()
         protected = (parsed.scheme, parsed.netloc) == (
             b.scheme,
             b.netloc,
@@ -1349,11 +1350,11 @@ class VideoApiManager(ApiManager):
         for attempt in range(attempts):
             try:
                 current = url
-                ensure_safe_artifact_url(current, base_host)
                 downloaded = False
                 for _hop in range(6):
                     cur_headers = headers if current == url else {}
                     cur_proxy = self._get_request_proxy(current, use_proxy)
+                    await check_artifact_url(current, base, proxied=bool(cur_proxy))
                     async with session.get(
                         current,
                         headers=cur_headers,
@@ -1366,19 +1367,16 @@ class VideoApiManager(ApiManager):
                             if not loc:
                                 raise aiohttp.ClientError("重定向缺少 Location")
                             current = urljoin(current, loc)
-                            ensure_safe_artifact_url(current, base_host)
                             continue
                         resp.raise_for_status()
                         if resp.content_length and resp.content_length > max_size:
-                            raise VideoError(
-                                "视频超过下载大小上限，请在配置中调整最大视频大小。"
-                            )
+                            raise VideoError(too_large)
                         total = 0
                         with path.open("wb") as output:
                             async for chunk in resp.content.iter_chunked(64 * 1024):
                                 total += len(chunk)
                                 if total > max_size:
-                                    raise VideoError("视频超过下载大小上限。")
+                                    raise VideoError(too_large)
                                 output.write(chunk)
                         downloaded = True
                         break

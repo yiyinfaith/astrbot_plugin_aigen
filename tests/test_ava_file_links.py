@@ -76,7 +76,7 @@ class FileStreamKeepaliveTest(unittest.IsolatedAsyncioTestCase):
             mgr._post_model_json = post
             await getattr(mgr, method)(
                 "https://gw.example.com/v1/x", {"model": "m", **effective}, "k", "sys", "做一份文档",
-                [], [], None, 3, file_api._UsageAccumulator(),
+                [], [], types.SimpleNamespace(), 3, file_api._UsageAccumulator(),
             )
         return bodies
 

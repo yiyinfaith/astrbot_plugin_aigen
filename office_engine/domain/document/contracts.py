@@ -172,6 +172,8 @@ def _copy_raw_block(block: object) -> object:
 def _extract_text_from_column_alias(value: object) -> str:
     if isinstance(value, str):
         return value.strip()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
     if not isinstance(value, Mapping):
         return ""
     if isinstance(value.get("text"), str) and value["text"].strip():
@@ -192,19 +194,42 @@ def _unwrap_singleton_list(value: object) -> object:
     return current
 
 
+def _flatten_table_records(block: dict) -> None:
+    """Turn records and ``{"header", "key"}`` columns into plain headers and rows."""
+    from ...services.python_renderer import is_cell, table_parts
+
+    rows = block.get("rows")
+    headers = block.get("headers") or block.get("columns") or []
+    if not isinstance(rows, list) or not isinstance(headers, list):
+        return
+    if not any(
+        isinstance(item, dict) and not is_cell(item) and "blocks" not in item
+        for item in (*rows, *headers)
+    ):
+        return
+    head, body = table_parts(rows, headers)
+    block["headers"] = head
+    block["rows"] = [
+        [
+            "" if cell is None else cell if isinstance(cell, (dict, list)) else str(cell)
+            for cell in row
+        ]
+        for row in body
+    ]
+    block.pop("columns", None)
+
+
 def _normalize_table_header_alias(block: dict) -> None:
     if block.get("type") != "table":
         return
+    _flatten_table_records(block)
     raw_headers = block.get("headers")
     if isinstance(raw_headers, list) and raw_headers:
+        # Blank headers keep their place, so the others stay above their columns.
         normalized_headers = [
-            text
-            for text in (
-                _extract_text_from_column_alias(header) for header in raw_headers
-            )
-            if text
+            _extract_text_from_column_alias(header) for header in raw_headers
         ]
-        if normalized_headers:
+        if any(normalized_headers):
             block["headers"] = normalized_headers
             block.pop("columns", None)
             return

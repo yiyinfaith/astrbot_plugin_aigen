@@ -6,6 +6,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import column_index_from_string, get_column_letter
 
+from ...compat import write_cell_value
 from .models import WorkbookModel
 
 HEADER_FONT = Font(bold=True)
@@ -37,7 +38,8 @@ def _write_worksheet_rows(
 ) -> None:
     for row_index, row in enumerate(rows, start=1):
         for column_index, value in enumerate(row, start=1):
-            cell = worksheet.cell(row=row_index, column=column_index, value=value)
+            cell = worksheet.cell(row=row_index, column=column_index)
+            write_cell_value(cell, value)
             cell.alignment = DEFAULT_ALIGNMENT
             if row_index == header_row:
                 cell.font = HEADER_FONT

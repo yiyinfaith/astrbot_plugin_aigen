@@ -23,11 +23,13 @@ from .generation_params import (
 )
 from .utils import (
     UnsafeUrlError,
+    check_artifact_url,
     ensure_safe_artifact_url,
     normalize_api_root,
     read_api_response,
     read_image_response,
     redact_url_for_log,
+    stream_lines,
 )
 
 
@@ -519,7 +521,7 @@ class ApiManager:
     def _parse_gemini_stream_response(response_text: str) -> Dict | None:
         """Merge Gemini ``streamGenerateContent`` SSE chunks into one response."""
         candidates = []
-        for line in response_text.splitlines():
+        for line in stream_lines(response_text):
             line = line.strip()
             if not line or line.startswith(":"):
                 continue
@@ -561,7 +563,7 @@ class ApiManager:
         response_data: Dict = {}
         output_items = []
         saw_json = False
-        for line in response_text.splitlines():
+        for line in stream_lines(response_text):
             line = line.strip()
             if not line or line.startswith(":"):
                 continue
@@ -995,7 +997,7 @@ class ApiManager:
             # A few compatible Images endpoints return one JSON object per
             # ``data:`` SSE event when streaming is enabled.
             stream_items = []
-            for line in resp_text.splitlines():
+            for line in stream_lines(resp_text):
                 line = line.strip()
                 if line.startswith("data:"):
                     line = line[5:].strip()
@@ -1742,14 +1744,13 @@ class ApiManager:
             raise ImageDownloadError("结果图片地址为空", "", url_expires_at)
 
         img_url = self._resolve_result_image_url(img_url, base_url)
-        base_host = (urlsplit(str(base_url or "")).hostname or "").lower()
+        proxy = self._get_request_proxy(img_url, proxy)
         try:
-            ensure_safe_artifact_url(img_url, base_host)
+            ensure_safe_artifact_url(img_url, urlsplit(str(base_url or "")).hostname or "")
         except UnsafeUrlError:
             track(state="failed")
             raise
         track(state="completed")
-        proxy = self._get_request_proxy(img_url, proxy)
 
         session = await self._get_session()
         timeout_val = max(30, int(self.config.get("timeout", 120)))
@@ -1769,27 +1770,12 @@ class ApiManager:
         }
 
         parsed = urlparse(img_url)
-        host = (parsed.netloc or "").lower()
-
-        should_try_dual_route = bool(proxy) and any(
-            keyword in host
-            for keyword in [
-                "googleapis.com",
-                "googleusercontent.com",
-                "gstatic.com",
-                "storage.googleapis.com",
-            ]
+        host = (parsed.hostname or "").lower()
+        google_hosted = f".{host}".endswith(
+            (".googleapis.com", ".googleusercontent.com", ".gstatic.com")
         )
-
-        should_try_ipv4_race = (not proxy) and any(
-            keyword in host
-            for keyword in [
-                "googleapis.com",
-                "googleusercontent.com",
-                "gstatic.com",
-                "storage.googleapis.com",
-            ]
-        )
+        should_try_dual_route = bool(proxy) and google_hosted
+        should_try_ipv4_race = not proxy and google_hosted
 
         async def _download_once(
             current_proxy: str, route_name: str, current_session=None
@@ -1800,6 +1786,7 @@ class ApiManager:
                 current = img_url
                 for _hop in range(6):
                     hop_proxy = self._get_request_proxy(current, current_proxy)
+                    await check_artifact_url(current, base_url, proxied=bool(hop_proxy))
                     async with active_session.get(
                         current,
                         proxy=hop_proxy,
@@ -1812,7 +1799,6 @@ class ApiManager:
                             if not loc:
                                 return route_name, None, "下载结果图重定向缺少 Location"
                             current = urljoin(current, loc)
-                            ensure_safe_artifact_url(current, base_host)
                             continue
                         if img_resp.status != 200:
                             return (
@@ -2436,7 +2422,7 @@ class ApiManager:
                     full_content = ""
                     tool_calls_buffer = {}  # {index: "arguments"}
 
-                    lines = resp_text.splitlines()
+                    lines = stream_lines(resp_text)
                     valid_stream = False
                     extracted_images = []
                     extracted_data_arr = []

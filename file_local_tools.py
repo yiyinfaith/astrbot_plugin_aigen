@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import os
+import re
 import sys
 import tempfile
+from collections.abc import Container, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -14,6 +18,7 @@ from typing import Any
 from astrbot.api import logger
 
 from .file_inputs import CollectedFile, sanitize_upload_name
+from .office_engine.compat import LiteralText, WrittenDecimal, import_pymupdf
 from .office_engine.domain.document.contracts import (
     AddBlocksRequest,
     CreateDocumentRequest,
@@ -45,6 +50,16 @@ from .office_engine.domain.workbook.session_store import WorkbookSessionStore
 from .office_engine.services.office_generator import OfficeGenerator
 from .office_engine.services.pdf_converter import PDFConverter
 from .office_engine.services.preview_generator import PreviewGenerator
+from .office_engine.services.python_renderer import (
+    clean_text,
+    is_cell,
+    item_text,
+    table_rows,
+    write_document,
+    write_docx,
+    write_pptx,
+)
+from .office_engine.utils import extract_ppt_text, extract_word_text
 
 TEXT_SUFFIXES = {
     ".txt",
@@ -66,8 +81,23 @@ TEXT_SUFFIXES = {
     ".ini",
     ".toml",
     ".cfg",
+    *(
+        f".{name}"
+        for name in (
+            "tsv svg java c h cpp hpp cs go rs rb php sh bat ps1 kt swift lua r vue jsx tsx scss less conf env "
+            "properties srt vtt ass tex bib rst diff patch gradle dart scala pl m proto graphql"
+        ).split()
+    ),
 }
 
+_BINARY_SUFFIXES = {
+    f".{name}"
+    for name in (
+        "pdf image png jpg jpeg gif webp bmp tif tiff ico psd heic audio mp3 wav flac ogg m4a aac amr "
+        "video mp4 mov avi mkv webm zip rar 7z gz tar bz2 xz exe dll so bin iso apk jar class pyc "
+        "xlsm xlsb dotx potx odt ods odp rtf epub mobi ttf otf woff woff2 db sqlite sqlite3"
+    ).split()
+}
 MAX_READ_CHARS = 30000
 
 
@@ -132,17 +162,19 @@ def _normalize_theme_name(raw: str) -> str:
     return mapped if mapped in SUPPORTED_THEMES else "business_report"
 
 
-def _unique_output_path(directory: Path, filename: str) -> Path:
+def _unique_output_path(
+    directory: Path, filename: str, reserved: Container[Path] = ()
+) -> Path:
     base = sanitize_upload_name(filename, fallback="output.bin")
     candidate = _safe_child(directory, base)
-    if not candidate.exists():
+    if candidate not in reserved and not candidate.exists():
         return candidate
     stem, dot, ext = base.rpartition(".")
     counter = 2
     while True:
         alt = f"{stem}_{counter}.{ext}" if dot else f"{base}_{counter}"
         candidate = _safe_child(directory, alt)
-        if not candidate.exists():
+        if candidate not in reserved and not candidate.exists():
             return candidate
         counter += 1
 
@@ -169,106 +201,221 @@ def _safe_child(base: Path, filename: str) -> Path:
     return candidate
 
 
-def _write_simple_docx(path: Path, payload: dict[str, Any], default_font: str = "Microsoft YaHei") -> None:
-    """Fallback Python docx writer when Node renderer is not built."""
-    from docx import Document
+_OFFICE_SUFFIXES = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf"}
+_OFFICE_TYPES = {
+    "word": ".docx",
+    "docx": ".docx",
+    "doc": ".docx",
+    "excel": ".xlsx",
+    "xlsx": ".xlsx",
+    "xls": ".xlsx",
+    "ppt": ".pptx",
+    "pptx": ".pptx",
+}
+_TEXT_TYPES = {
+    "txt": ".txt",
+    "text": ".txt",
+    "md": ".md",
+    "markdown": ".md",
+    "csv": ".csv",
+    "json": ".json",
+    "html": ".html",
+}
+# What may follow an apostrophe that keeps a value as text.
+_QUOTED_VALUE = re.compile(r"=.*|[-+]?[\d.,/:%\- ]*\d[\d.,/:%\- ]*", re.DOTALL)
+_NUMBER_TEXT = re.compile(r"-?(?:0|[1-9]\d{0,10})(?:\.\d+)?")
+_CODE_HEADER = re.compile(r"\s*(?:.*(?:版本号?|章节号?|编号|序号|代码|月份|年月|日期)|(?:.*\b)?(?:version|chapter|code|month|date|id))\s*", re.IGNORECASE)
+_PADDED_NUMBER = re.compile(r"0\d+")
 
-    doc = Document()
-    title = str(payload.get("title") or "").strip()
-    if title:
-        doc.add_heading(title, level=0)
 
+def _with_suffix(filename: str, suffix: str, fallback: str) -> str:
+    """Give a file name the wanted suffix, replacing another Office suffix."""
+    name = filename or fallback
+    if name.lower().endswith(suffix):
+        return name
+    current = Path(name).suffix
+    if current.lower() in _OFFICE_SUFFIXES:
+        name = name[: -len(current)] or fallback
+    return name + suffix
+
+
+def _typed_rows(rows: list[list[Any]]) -> list[list[Any]]:
+    """Store numeric text of a whole sheet as numbers so Excel can calculate with it.
+
+    Models send table cells as text. A leading apostrophe keeps a cell as text, and
+    numbers too long for Excel stay text. So do columns with zero-padded codes and
+    columns whose header names a code, version or date. Trailing zeros stay visible.
+    """
+    header = rows[0] if rows else []
+    codes = {
+        index
+        for index, name in enumerate(header)
+        if isinstance(name, str) and _CODE_HEADER.fullmatch(name)
+    }
+    for row in rows:
+        for index, cell in enumerate(row):
+            if isinstance(cell, str) and _PADDED_NUMBER.fullmatch(cell.strip()):
+                codes.add(index)
+
+    def typed(index: int, cell: Any) -> Any:
+        if is_cell(cell):
+            cell = item_text(cell)
+        if isinstance(cell, (list, dict)):
+            return json.dumps(cell, ensure_ascii=False)
+        if not isinstance(cell, str):
+            return cell
+        cell = clean_text(cell)
+        if cell.startswith("'") and _QUOTED_VALUE.fullmatch(cell[1:]):
+            text = cell[1:]
+            return LiteralText(text) if text.startswith("=") else text
+        text = cell.strip()
+        # Excel keeps 15 significant digits.
+        digits = len(text.replace(".", "").lstrip("-0"))
+        if index in codes or digits > 15 or not _NUMBER_TEXT.fullmatch(text):
+            return cell
+        if "." not in text:
+            return int(text)
+        return WrittenDecimal(text) if text.endswith("0") else float(text)
+
+    return [[typed(index, cell) for index, cell in enumerate(row)] for row in rows]
+
+
+def _excel_sheets(content: list[Any]) -> list[Any]:
+    """Return the sheets of a list, which may also be the rows of a single sheet."""
+    if content and all(
+        isinstance(item, dict)
+        and any(isinstance(item.get(key), list) for key in ("data", "rows"))
+        for item in content
+    ):
+        return content
+    return [{"name": "Sheet1", "data": content}]
+
+
+_BLOCK_KEYS = {
+    "type", "title", "subtitle", "heading", "text", "runs", "content", "items", "bullets", "paragraph",
+    "paragraphs", "table", "headers", "rows", "metrics", "path", "blocks", "columns", "data", "list",
+    "hero_banner", "accent_box", "summary_card", "metric_cards", "image", "group", "toc", "page_template",
+}  # fmt: skip
+# Payload fields that steer the layout and never appear in the document.
+_LAYOUT_KEY = re.compile(
+    r"(?:.*_)?(?:type|style|align|alignment|grid|emphasis|color|font|format|variant|theme|template|density"
+    r"|layout|orientation|path|url|id|level|levels|mode|size|width|height|fill|background|accent|border)"
+    r"|filename|theme_name|header_footer|metadata"
+)
+
+
+def _payload_texts(value: Any, key: str = "") -> Iterator[str]:
+    """Yield every piece of text in a document payload, layout settings left out."""
+    if isinstance(value, dict):
+        for name, item in value.items():
+            if not _LAYOUT_KEY.fullmatch(str(name)):
+                yield from _payload_texts(item, str(name))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _payload_texts(item, key)
+    elif isinstance(value, str) and value.strip():
+        yield value
+
+
+def _csv_text(content: Any) -> Any:
+    """Write rows sent as JSON as comma-separated text; other content stays as it is."""
+    rows = content
+    if isinstance(content, str):
+        try:
+            rows = json.loads(content)
+        except ValueError:
+            return content
+    if not isinstance(rows, list) or not any(isinstance(row, (list, dict)) for row in rows):
+        return content
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator="\n").writerows(table_rows(rows))
+    return buffer.getvalue()
+
+
+def _word_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Merge the simple fields of a Word payload into ``blocks`` if it uses both.
+
+    Also unwraps ``[{"title": ..., "paragraphs": [...]}]``, a document sent as a list,
+    and turns a list of plain records into a table.
+    """
     blocks = payload.get("blocks")
     if isinstance(blocks, list) and blocks:
-        for block in blocks:
-            if not isinstance(block, dict):
-                doc.add_paragraph(str(block))
-                continue
-            btype = str(block.get("type") or "paragraph").lower()
-            if btype == "heading":
-                level = max(1, min(6, int(block.get("level", 1) or 1)))
-                doc.add_heading(str(block.get("text") or ""), level=level)
-            elif btype == "list":
-                style = "List Number" if block.get("ordered") else "List Bullet"
-                for item in block.get("items") or []:
-                    text = item.get("text", str(item)) if isinstance(item, dict) else str(item)
-                    doc.add_paragraph(text, style=style)
-            elif btype == "table":
-                headers = block.get("headers") or []
-                rows = block.get("rows") or []
-                all_rows = ([headers] if headers else []) + list(rows)
-                if all_rows:
-                    cols = max(len(r) for r in all_rows)
-                    tbl = doc.add_table(rows=len(all_rows), cols=cols)
-                    for r_idx, row in enumerate(all_rows):
-                        for c_idx in range(min(cols, len(row))):
-                            cell = row[c_idx]
-                            txt = cell.get("text", str(cell)) if isinstance(cell, dict) else str(cell)
-                            tbl.cell(r_idx, c_idx).text = txt
-            elif btype == "page_break":
-                doc.add_page_break()
-            else:
-                text = str(block.get("text") or block.get("content") or "").strip()
-                if text:
-                    doc.add_paragraph(text)
+        if all(isinstance(block, dict) and not _BLOCK_KEYS & block.keys() for block in blocks):
+            payload, blocks = {**payload, "table": payload.get("table") or blocks}, []
     else:
-        for para in payload.get("paragraphs") or []:
-            text = str(para).strip()
-            if text:
-                doc.add_paragraph(text)
-        table_data = payload.get("table")
-        if isinstance(table_data, list) and table_data:
-            cols = max(len(r) if isinstance(r, list) else 1 for r in table_data)
-            tbl = doc.add_table(rows=len(table_data), cols=cols)
-            for r_idx, row in enumerate(table_data):
-                row_items = row if isinstance(row, list) else [row]
-                for c_idx, val in enumerate(row_items):
-                    tbl.cell(r_idx, c_idx).text = "" if val is None else str(val)
-        if not title and not payload.get("paragraphs") and not table_data:
-            raw_text = str(payload.get("text") or payload.get("content") or "")
-            if raw_text:
-                for line in raw_text.splitlines():
-                    doc.add_paragraph(line)
+        table = payload.get("table")
+        records = isinstance(table, list) and any(isinstance(row, dict) for row in table)
+        if not isinstance(table, dict) and not records:
+            return payload
+        blocks = []
 
-    doc.save(str(path))
+    def simple(part: dict[str, Any]) -> list[Any]:
+        paragraphs = part.get("paragraphs") or []
+        paragraphs = paragraphs if isinstance(paragraphs, list) else [paragraphs]
+        found = [
+            item if isinstance(item, dict) else {"type": "paragraph", "text": str(item)}
+            for item in paragraphs
+        ]
+        table = part.get("table")
+        if isinstance(table, dict):
+            found.append({**table, "type": "table"})
+        elif isinstance(table, list) and table:
+            header, *rows = table_rows(table)
+            found.append({"type": "table", "headers": header, "rows": rows})
+        return found
+
+    merged = simple(payload)
+    title = payload.get("title")
+    for block in blocks:
+        if (
+            isinstance(block, dict)
+            and not block.get("type")
+            and any(key in block for key in ("paragraphs", "table", "blocks"))
+        ):
+            heading = block.get("title") or block.get("heading")
+            if heading and len(blocks) == 1 and not title:
+                title = heading
+            elif heading:
+                merged.append({"type": "heading", "level": 1, "text": str(heading)})
+            for key in ("subtitle", "text", "content"):
+                value = block.get(key) or []
+                merged += simple({"paragraphs": value})
+            merged += simple(block)
+            for key in ("items", "bullets", "points"):
+                if items := block.get(key):
+                    merged.append({"type": "list", "items": items if isinstance(items, list) else [items]})
+            if block.get("headers") or block.get("rows"):
+                merged.append({"type": "table", **{key: block.get(key) or [] for key in ("headers", "rows")}})
+            if block.get("metrics"):
+                merged.append({"type": "metric_cards", "metrics": block["metrics"]})
+            nested = block.get("blocks")
+            merged += nested if isinstance(nested, list) else []
+        else:
+            merged.append(block)
+    result = {key: value for key, value in payload.items() if key not in {"paragraphs", "table"}}
+    if title:
+        result["title"] = title
+        # The Node renderer reads the title from the metadata.
+        metadata = payload.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        result["metadata"] = {**metadata, "title": metadata.get("title") or str(title)}
+    return {**result, "blocks": merged}
 
 
-def _render_document_python_fallback(document: Any, output_path: Path, default_font: str) -> Path:
-    """Fallback renderer for structured DocumentModel when Node renderer is unavailable."""
-    if document.format == "ppt":
-        from pptx import Presentation
-
-        prs = Presentation()
-        for block in document.blocks:
-            bdict = block.model_dump(mode="json")
-            btype = bdict.get("type", "")
-            layout = prs.slide_layouts[0 if btype == "title_slide" else 1]
-            slide = prs.slides.add_slide(layout)
-            if slide.shapes.title is not None:
-                slide.shapes.title.text = str(bdict.get("title") or "")
-            body_lines: list[str] = []
-            if bdict.get("subtitle"):
-                body_lines.append(str(bdict["subtitle"]))
-            for bullet in bdict.get("bullets") or bdict.get("points") or []:
-                body_lines.append(str(bullet))
-            if bdict.get("body"):
-                body_lines.append(str(bdict["body"]))
-            if body_lines and len(slide.placeholders) > 1:
-                tf = slide.placeholders[1].text_frame
-                tf.clear()
-                for idx, line in enumerate(body_lines):
-                    p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
-                    p.text = line
-        prs.save(str(output_path))
-        return output_path
-
-    # Word fallback
-    payload = {
-        "title": getattr(document.metadata, "title", ""),
-        "blocks": [b.model_dump(mode="json") for b in document.blocks],
-    }
-    _write_simple_docx(output_path, payload, default_font=default_font)
-    return output_path
+def _slice_text(
+    pieces: Iterable[str], offset: int, limit: int
+) -> tuple[str, int | None]:
+    """Return one page of a text stream and the offset of the next page."""
+    collected: list[str] = []
+    position, end = 0, offset + limit
+    for piece in pieces:
+        start, position = position, position + len(piece)
+        if position <= offset:
+            continue
+        collected.append(piece[max(0, offset - start) : max(0, end - start)])
+        if position > end:
+            return "".join(collected), end
+    return "".join(collected), None
 
 
 def local_engine_status() -> dict[str, Any]:
@@ -290,7 +437,8 @@ def local_engine_status() -> dict[str, Any]:
         "python_docx": importlib.util.find_spec("docx") is not None,
         "openpyxl": importlib.util.find_spec("openpyxl") is not None,
         "python_pptx": importlib.util.find_spec("pptx") is not None,
-        "pymupdf": importlib.util.find_spec("fitz") is not None,
+        "pymupdf": importlib.util.find_spec("pymupdf") is not None
+        or importlib.util.find_spec("fitz") is not None,
         "pdfplumber": importlib.util.find_spec("pdfplumber") is not None,
         "pdf2docx": importlib.util.find_spec("pdf2docx") is not None,
         "node_renderer": node_backend.is_available(),
@@ -323,6 +471,9 @@ class FileLocalToolbox:
         for d in (self.inputs_dir, self.outputs_dir, self.images_dir):
             d.mkdir(parents=True, exist_ok=True)
 
+        # Set by the tool loop before each round; None outside of it.
+        self.turns_left: int | None = None
+        self._export_paths: dict[tuple[str, str], Path] = {}
         self.config = dict(config or {})
         self.word_cfg = _sub_cfg(self.config, "word")
         self.excel_cfg = _sub_cfg(self.config, "excel")
@@ -371,6 +522,8 @@ class FileLocalToolbox:
             self.input_paths: list[Path] = []
             self.image_paths: list[Path] = []
             self.exported_paths: list[Path] = []
+            self._readable: dict[tuple, Path] = {}
+            self._pdf_pages: dict[tuple, dict[int, str]] = {}
 
             # Materialize uploaded inputs & images into isolated task workspace.
             used_names: set[str] = set()
@@ -434,7 +587,12 @@ class FileLocalToolbox:
             "工作规范：",
             "1. 如用户上传了参考文件，请先调用 list_task_files / read_file 了解文件内容后再生成或修改。",
             "2. 生成高质量 Word / PPT 推荐使用结构化链路：create_document -> add_blocks / add_slides -> finalize_document -> export_document；简单文档也可直接用 create_office_file。",
-            "3. 生成结构化 Excel 推荐使用 create_workbook -> write_rows -> export_workbook；需要复杂公式/样式/图表且已启用脚本工具时可用 execute_excel_script。",
+            "3. 生成结构化 Excel 推荐使用 create_workbook -> write_rows -> export_workbook"
+            + (
+                "；需要公式、样式或图表时使用 execute_excel_script。"
+                if self.excel_script_enabled
+                else "；本次不能写入公式，需要计算的单元格请直接写入结果。"
+            ),
             "4. 需要转换格式时使用 convert_to_pdf 或 convert_from_pdf。",
             "5. 完成所有文件导出后，用简洁中文总结生成或处理的结果（包含文件名与主要内容），不要编造未生成的路径。",
         ]
@@ -460,14 +618,21 @@ class FileLocalToolbox:
             },
             {
                 "name": "read_file",
-                "description": "读取本次任务中的 Word(.docx)、Excel(.xlsx/.csv)、PPT(.pptx)、PDF(.pdf) 或文本/代码文件内容。",
+                "description": (
+                    "读取本次任务中的 Word、Excel、PPT、PDF（含旧版 .doc/.xls/.ppt）或文本/代码文件内容。"
+                    "内容较长时分段返回；返回结果含 next_offset 表示还没有读完，需继续读取。"
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "filename": {"type": "string", "description": "要读取的文件名"},
                         "max_chars": {
                             "type": "integer",
-                            "description": "最多返回字符数，默认 16000",
+                            "description": f"本次最多返回字符数，默认 16000，最多 {MAX_READ_CHARS}",
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "description": "从第几个字符开始读取，默认 0；继续读取时填上次返回的 next_offset",
                         },
                     },
                     "required": ["filename"],
@@ -478,7 +643,7 @@ class FileLocalToolbox:
                 "description": (
                     "一步创建简单文件（支持 word/docx、excel/xlsx、ppt/pptx、txt、md、csv、json、html）。"
                     "content 传 JSON 字符串或纯文本：Word 支持 {\"title\", \"paragraphs\", \"table\", \"blocks\"}；"
-                    "Excel 支持 {\"sheets\": [{\"name\", \"data\"}]}；"
+                    "Excel 支持 {\"sheets\": [{\"name\", \"data\"}]}，纯数字按数值写入，需要保留为文本时在前面加英文单引号；"
                     "PPT 支持 {\"slides\": [{\"title\", \"content\"}]}；文本类直接传正文字符串。"
                 ),
                 "parameters": {
@@ -596,7 +761,16 @@ class FileLocalToolbox:
                 },
                 {
                     "name": "write_rows",
-                    "description": "向结构化 Excel 工作簿指定工作表写入纯数据行（文本、数字或布尔值；不支持 = 公式，复杂公式请用 execute_excel_script）。",
+                    "description": (
+                        "向结构化 Excel 工作簿指定工作表写入数据行，可分多次调用，默认接在已有内容后面。"
+                        "单元格填写文字；纯数字会自动按数值写入，需要保留为文本时在前面加英文单引号，例如 '1001。"
+                        "不支持 = 开头的公式"
+                        + (
+                            "，公式请用 execute_excel_script。"
+                            if self.excel_script_enabled
+                            else "，请写入计算好的结果。"
+                        )
+                    ),
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -610,7 +784,10 @@ class FileLocalToolbox:
                                 },
                                 "description": "二维行数据数组",
                             },
-                            "start_row": {"type": "integer", "description": "起始行号（1-based，可选）"},
+                            "start_row": {
+                                "type": "integer",
+                                "description": "起始行号，从 1 开始。省略时接在该表已有内容之后；填写已有内容的行号会覆盖原内容",
+                            },
                         },
                         "required": ["workbook_id", "sheet_name", "rows"],
                     },
@@ -635,7 +812,8 @@ class FileLocalToolbox:
                 {
                     "name": "execute_excel_script",
                     "description": (
-                        "在隔离的任务目录中执行 Python openpyxl/pandas 脚本处理或生成复杂 Excel。"
+                        "执行 Python openpyxl/pandas 脚本处理或生成复杂 Excel。"
+                        "只处理本次任务的文件，不要读写其他位置、访问网络或启动其他程序。"
                         "脚本可通过环境变量 INPUT_DIR、OUTPUT_DIR 读取输入文件并写入输出 .xlsx 文件。"
                     ),
                     "parameters": {
@@ -736,158 +914,293 @@ class FileLocalToolbox:
                 result = {"ok": False, "error": f"未知工具：{name}"}
         except Exception as exc:  # noqa: BLE001
             logger.warning("Local file tool %s failed: %s", name, exc)
-            result = {"ok": False, "error": str(exc)}
+            result = {"ok": False, "error": str(exc) or type(exc).__name__}
+        if self.turns_left is not None and self.turns_left <= 3:
+            result["turns_left"] = self.turns_left
+            result["turns_note"] = "剩余工具调用轮数不多，请尽快生成并导出文件。"
         return json.dumps(result, ensure_ascii=False, default=str)
 
     async def _tool_read_file(self, args: dict[str, Any]) -> dict[str, Any]:
         filename = str(args.get("filename") or "").strip()
         max_chars = max(500, min(MAX_READ_CHARS, int(args.get("max_chars") or 16000)))
+        offset = max(0, int(args.get("offset") or 0))
         path = self._find_task_file(filename)
-        text = await asyncio.to_thread(self._read_file_sync, path, max_chars)
-        return {
+        source = path
+        if path.suffix.lower() in {".doc", ".ppt"}:
+            source = await self._readable_copy(path)
+        text, next_offset = await asyncio.to_thread(
+            lambda: _slice_text(self._file_text(source), offset, max_chars)
+        )
+        result = {
             "ok": True,
             "filename": path.name,
             "size": path.stat().st_size,
             "content": text,
         }
+        if next_offset is not None:
+            result["next_offset"] = next_offset
+            result["note"] = (
+                f"内容未读完；以 offset={next_offset} 再次调用 read_file 可继续读取，"
+                f"max_chars 最大 {MAX_READ_CHARS}。"
+                + (
+                    ""
+                    if self.turns_left is None
+                    else f"本次任务还可调用工具 {self.turns_left} 轮，请预留至少 3 轮用于生成文件；"
+                    "确实读不完时，根据已读内容完成，并向用户说明只读取了一部分。"
+                )
+            )
+        elif not text.strip():
+            result["note"] = (
+                "已到文件末尾，没有更多内容。"
+                if offset
+                else "PDF 中没有可提取的文字，可能是扫描件或纯图片，请如实告知用户，不要猜测内容。"
+                if source.suffix.lower() == ".pdf"
+                else "文件中没有可读取的文字，请如实告知用户，不要猜测内容。"
+            )
+        return result
 
-    def _read_file_sync(self, path: Path, max_chars: int) -> str:
+    async def _readable_copy(self, path: Path) -> Path:
+        """Turn a legacy .doc/.ppt into a text or PDF copy that can be read page by page."""
+        stat = path.stat()
+        key = (str(path), stat.st_size, stat.st_mtime_ns)
+        copy = self._readable.get(key)
+        if copy is not None and copy.is_file():
+            return copy
+        folder = self.task_dir / "readable"
+        folder.mkdir(exist_ok=True)
+        extract = extract_word_text if path.suffix.lower() == ".doc" else extract_ppt_text
+        text = await asyncio.to_thread(extract, path)
+        if text:
+            copy = folder / f"{len(self._readable) + 1}.txt"
+            await asyncio.to_thread(copy.write_text, text, "utf-8")
+        else:
+            converted = await self.pdf_converter.office_to_pdf(path)
+            if not converted or not Path(converted).is_file():
+                raise RuntimeError(
+                    f"无法读取旧版格式 {path.suffix}：服务器需要安装 LibreOffice；"
+                    f"也可以请用户另存为 {path.suffix}x 后重新发送。"
+                )
+            copy = folder / f"{len(self._readable) + 1}.pdf"
+            Path(converted).replace(copy)
+        self._readable[key] = copy
+        return copy
+
+    def _pdf_page_text(self, path: Path) -> Iterator[str]:
+        """Yield page texts, keeping extracted pages for the next read_file call."""
+        stat = path.stat()
+        pages = self._pdf_pages.setdefault(
+            (str(path), stat.st_size, stat.st_mtime_ns), {}
+        )
+        try:
+            import pdfplumber
+        except ImportError:
+            with import_pymupdf().open(str(path)) as document:
+                for index, page in enumerate(document):
+                    if index not in pages:
+                        pages[index] = page.get_text("text").strip()
+                    yield pages[index]
+            return
+        with pdfplumber.open(str(path)) as document:
+            for index, page in enumerate(document.pages):
+                if index not in pages:
+                    pages[index] = (page.extract_text() or "").strip()
+                    page.close()
+                yield pages[index]
+
+    def _file_text(self, path: Path) -> Iterator[str]:
+        """Yield a task file's text piece by piece, so large files stay cheap to page."""
         suffix = path.suffix.lower()
         if suffix in TEXT_SUFFIXES:
-            raw = _read_text(path)
-            return raw[:max_chars] + ("\n...[已截断]" if len(raw) > max_chars else "")
-        if suffix == ".docx":
-            from docx import Document
-
-            doc = Document(str(path))
-            parts: list[str] = []
-            for p in doc.paragraphs:
-                if p.text.strip():
-                    parts.append(p.text)
-            for idx, tbl in enumerate(doc.tables, 1):
-                parts.append(f"\n[表格 {idx}]")
-                for row in tbl.rows:
-                    parts.append(" | ".join(c.text.strip().replace("\n", " ") for c in row.cells))
-            if self.word_cfg.get("enable_docx_image_review", False):
-                import zipfile
-
-                try:
-                    with zipfile.ZipFile(path, "r") as zf:
-                        media = [
-                            (info.filename.rsplit("/", 1)[-1], info.file_size)
-                            for info in zf.infolist()
-                            if info.filename.startswith("word/media/") and not info.is_dir()
-                        ]
-                    if media:
-                        parts.append(
-                            "\n[内嵌图片核查] "
-                            + "、".join(f"{name} ({size}B)" for name, size in media[:20])
-                        )
-                except Exception:  # noqa: BLE001
-                    pass
-            text = "\n".join(parts)
-            return text[:max_chars] + ("\n...[已截断]" if len(text) > max_chars else "")
-        if suffix in {".xlsx", ".xlsm"}:
+            yield _read_text(path)
+        elif suffix == ".docx":
+            yield from self._docx_text(path)
+        elif suffix in {".xlsx", ".xlsm"}:
             import openpyxl
 
-            wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
+            book = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
             try:
-                parts = []
-                for sheet in wb.sheetnames[:8]:
-                    ws = wb[sheet]
-                    parts.append(f"=== 工作表: {sheet} ===")
-                    row_count = 0
-                    for row in ws.iter_rows(values_only=True):
-                        if any(v is not None for v in row):
-                            parts.append(" | ".join("" if v is None else str(v) for v in row))
-                            row_count += 1
-                            if row_count >= 120:
-                                parts.append("...[该表已截断]")
-                                break
-                text = "\n".join(parts)
-                return text[:max_chars] + ("\n...[已截断]" if len(text) > max_chars else "")
+                for sheet in book.worksheets:
+                    yield f"=== 工作表: {sheet.title} ===\n"
+                    sheet.reset_dimensions()  # Some exporters store a wrong size.
+                    for row in sheet.iter_rows(values_only=True):
+                        if any(value is not None for value in row):
+                            yield " | ".join(
+                                "" if value is None else str(value) for value in row
+                            ) + "\n"
             finally:
-                wb.close()
-        if suffix == ".pptx":
+                book.close()
+        elif suffix == ".xls":
+            import xlrd
+
+            with xlrd.open_workbook(str(path), on_demand=True) as book:
+                for name in book.sheet_names():
+                    sheet = book.sheet_by_name(name)
+                    yield f"=== 工作表: {name} ===\n"
+                    for index in range(sheet.nrows):
+                        cells = [
+                            self._xls_cell(cell, book.datemode)
+                            for cell in sheet.row(index)
+                        ]
+                        if any(cells):
+                            yield " | ".join(cells) + "\n"
+                    book.unload_sheet(name)
+        elif suffix == ".pptx":
             from pptx import Presentation
 
-            prs = Presentation(str(path))
-            parts = []
-            for idx, slide in enumerate(prs.slides, 1):
-                parts.append(f"=== 第 {idx} 页 ===")
-                for shape in slide.shapes:
+            def shape_text(shapes: Any) -> Iterator[str]:
+                for shape in shapes:
                     if getattr(shape, "has_text_frame", False):
-                        t = shape.text_frame.text.strip()
-                        if t:
-                            parts.append(t)
+                        if shape.text_frame.text.strip():
+                            yield shape.text_frame.text.strip() + "\n"
                     if getattr(shape, "has_table", False):
                         for row in shape.table.rows:
-                            parts.append(" | ".join(c.text.strip() for c in row.cells))
-            text = "\n".join(parts)
-            return text[:max_chars] + ("\n...[已截断]" if len(text) > max_chars else "")
-        if suffix == ".pdf":
+                            yield " | ".join(c.text.strip() for c in row.cells) + "\n"
+                    if hasattr(shape, "shapes"):  # Grouped shapes.
+                        yield from shape_text(shape.shapes)
+
+            for index, slide in enumerate(Presentation(str(path)).slides, 1):
+                yield f"=== 第 {index} 页 ===\n"
+                yield from shape_text(slide.shapes)
+                if slide.has_notes_slide:
+                    notes = slide.notes_slide.notes_text_frame
+                    if notes is not None and notes.text.strip():
+                        yield f"[备注] {notes.text.strip()}\n"
+        elif suffix == ".pdf":
+            for index, text in enumerate(self._pdf_page_text(path), 1):
+                if text:
+                    yield f"--- 第 {index} 页 ---\n{text}\n\n"
+        else:
+            raise ValueError(
+                f"{path.name} 是二进制文件，无法按文字读取"
+                f"（{path.stat().st_size} 字节）。"
+            )
+
+    @staticmethod
+    def _xls_cell(cell: Any, datemode: int) -> str:
+        """Show an .xls cell the way Excel does: whole numbers, dates and booleans."""
+        import xlrd
+
+        if cell.ctype == xlrd.XL_CELL_DATE:
             try:
-                import pdfplumber
+                moment = xlrd.xldate_as_datetime(cell.value, datemode)
+            except (ValueError, OverflowError, xlrd.XLDateError):
+                return str(cell.value)
+            return (
+                moment.strftime("%H:%M:%S")
+                if cell.value < 1
+                else str(moment.date())
+                if moment.time().isoformat() == "00:00:00"
+                else str(moment)
+            )
+        if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+            return str(bool(cell.value))
+        if cell.ctype == xlrd.XL_CELL_ERROR:
+            return xlrd.error_text_from_code.get(cell.value, "#ERROR")
+        if cell.ctype == xlrd.XL_CELL_NUMBER and cell.value == int(cell.value):
+            return str(int(cell.value))
+        return str(cell.value).strip()
 
-                parts = []
-                with pdfplumber.open(str(path)) as pdf:
-                    for idx, page in enumerate(pdf.pages[:40], 1):
-                        txt = (page.extract_text() or "").strip()
-                        if txt:
-                            parts.append(f"--- 第 {idx} 页 ---\n{txt}")
-                text = "\n\n".join(parts)
-            except ImportError:
-                import fitz
+    def _docx_text(self, path: Path) -> Iterator[str]:
+        """Yield paragraphs and tables in document order."""
+        from docx import Document
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
 
-                doc = fitz.open(str(path))
-                try:
-                    parts = [
-                        f"--- 第 {idx} 页 ---\n{page.get_text('text').strip()}"
-                        for idx, page in enumerate(doc[:40], 1)
-                    ]
-                finally:
-                    doc.close()
-                text = "\n\n".join(parts)
-            return text[:max_chars] + ("\n...[已截断]" if len(text) > max_chars else "")
-        return f"[二进制文件 {path.name}，大小 {path.stat().st_size} 字节，无法按纯文本直接读取]"
+        document = Document(str(path))
+        # iter_inner_content() needs python-docx 1.1; older versions may be installed.
+        parts = (
+            Table(child, document) if child.tag.endswith("}tbl") else Paragraph(child, document)
+            for child in document.element.body.iterchildren()
+            if child.tag.endswith(("}p", "}tbl"))
+        )
+        tables = 0
+        for part in parts:
+            if isinstance(part, Table):
+                tables += 1
+                yield f"\n[表格 {tables}]\n"
+                for row in part.rows:
+                    yield " | ".join(
+                        cell.text.strip().replace("\n", " ") for cell in row.cells
+                    ) + "\n"
+            elif part.text.strip():
+                yield part.text + "\n"
+        if self.word_cfg.get("enable_docx_image_review", False):
+            import zipfile
+
+            with zipfile.ZipFile(path) as archive:
+                media = [
+                    f"{info.filename.rsplit('/', 1)[-1]} ({info.file_size}B)"
+                    for info in archive.infolist()
+                    if info.filename.startswith("word/media/") and not info.is_dir()
+                ]
+            if media:
+                yield "\n[内嵌图片核查] " + "、".join(media[:20]) + "\n"
 
     async def _tool_create_office_file(self, args: dict[str, Any]) -> dict[str, Any]:
         filename = str(args.get("filename") or "").strip()
-        file_type = str(args.get("file_type") or "").strip().lower()
+        file_type = str(args.get("file_type") or "").strip().lower().lstrip(".")
         content = args.get("content", "")
+        named = Path(filename).suffix.lower()
+        # Any text or code file keeps its own extension.
+        is_text = bool(re.fullmatch(r"\.[a-z][a-z0-9]{0,9}", named)) and not (
+            {named, f".{file_type}"} & _BINARY_SUFFIXES or named in _OFFICE_SUFFIXES
+        )
+        text_suffix = _TEXT_TYPES.get(file_type, "")
+        office_suffix = _OFFICE_TYPES.get(file_type, "")
+        if not office_suffix and not text_suffix and file_type != "pdf":
+            office_suffix = _OFFICE_TYPES.get(named.lstrip("."), "")
+        if not office_suffix and not text_suffix and is_text:
+            text_suffix = named
+        if file_type == "pdf" or not (office_suffix or text_suffix):
+            kind = file_type or named or "未填写"
+            return {
+                "ok": False,
+                "error": (
+                    f"不能直接创建 {kind} 文件。PDF 请先创建 Word、Excel 或 PPT 文件，"
+                    "再用 convert_to_pdf 转换；其他情况请改用 word、excel、ppt、txt、md、csv、json 或 html。"
+                ),
+            }
 
-        if file_type in {"word", "docx"}:
-            if not filename.lower().endswith(".docx"):
-                filename = f"{filename or 'document'}.docx"
+        if office_suffix and isinstance(content, (list, tuple)):
+            content = json.dumps(content, ensure_ascii=False)
+        if office_suffix == ".docx":
+            filename = _with_suffix(filename, ".docx", "document")
             out_path = _safe_child(self.outputs_dir, filename)
             if isinstance(content, dict):
                 payload = content
             elif isinstance(content, str):
                 try:
                     parsed = json.loads(content)
-                    payload = (
-                        parsed
-                        if isinstance(parsed, dict)
-                        else self.office_gen._parse_word_content(content)
-                    )
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                    elif isinstance(parsed, list) and parsed and all(
+                        isinstance(item, (dict, str)) for item in parsed
+                    ):
+                        payload = {"blocks": parsed}
+                    elif isinstance(parsed, list) and parsed and all(
+                        isinstance(item, list) for item in parsed
+                    ):
+                        payload = {"table": parsed}
+                    else:
+                        payload = self.office_gen._parse_word_content(content)
                 except json.JSONDecodeError:
                     payload = self.office_gen._parse_word_content(content)
             else:
                 payload = {"paragraphs": [str(content)]}
+            sent, payload = payload, _word_payload(payload)
             if self._node_backend.is_available():
                 try:
                     await self.office_gen._generate_word(out_path, payload)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Node Word render failed, using python-docx fallback: %s", exc)
-                    await asyncio.to_thread(_write_simple_docx, out_path, payload, self.default_font)
+                    await asyncio.to_thread(self._write_word, out_path, payload)
             else:
-                await asyncio.to_thread(_write_simple_docx, out_path, payload, self.default_font)
+                await asyncio.to_thread(self._write_word, out_path, payload)
             self._register_output(out_path)
-            return {"ok": True, "filename": out_path.name, "size": out_path.stat().st_size}
+            return await self._written(out_path, sent)
 
-        if file_type in {"excel", "xlsx"}:
-            if not filename.lower().endswith(".xlsx"):
-                filename = f"{filename or 'workbook'}.xlsx"
+        if office_suffix == ".xlsx":
+            filename = _with_suffix(filename, ".xlsx", "workbook")
             out_path = _safe_child(self.outputs_dir, filename)
             if isinstance(content, str):
                 try:
@@ -895,10 +1208,7 @@ class FileLocalToolbox:
                     if isinstance(parsed, dict):
                         payload = parsed
                     elif isinstance(parsed, list):
-                        if parsed and all(isinstance(x, dict) and "data" in x for x in parsed):
-                            payload = {"sheets": parsed}
-                        else:
-                            payload = {"sheets": [{"name": "Sheet1", "data": parsed}]}
+                        payload = {"sheets": _excel_sheets(parsed)}
                     else:
                         payload = self.office_gen._parse_excel_content(content)
                 except json.JSONDecodeError:
@@ -906,14 +1216,34 @@ class FileLocalToolbox:
             elif isinstance(content, dict):
                 payload = content
             else:
-                payload = {"sheets": [{"name": "Sheet1", "data": content if isinstance(content, list) else [[str(content)]]}]}
-            await self.office_gen._generate_excel(out_path, payload)
+                payload = {"sheets": _excel_sheets(content if isinstance(content, list) else [[str(content)]])}
+            if not payload.get("sheets"):
+                payload = {"sheets": [{"name": payload.get("title") or "Sheet1", **payload}]}
+            sheets = []
+            for sheet in payload["sheets"] if isinstance(payload["sheets"], list) else []:
+                if isinstance(sheet, list):
+                    sheet = {"data": sheet}
+                if not isinstance(sheet, dict):
+                    sheet = {"name": str(sheet)}
+                rows = sheet.get("data") or sheet.get("rows") or []
+                if not isinstance(rows, list):
+                    return {
+                        "ok": False,
+                        "error": f"工作表“{sheet.get('name') or 'Sheet1'}”的 data 必须是二维数组。",
+                    }
+                headers = sheet.get("headers") or sheet.get("columns")
+                sheets.append({**sheet, "data": _typed_rows(table_rows(rows, headers))})
+            if not any(sheet["data"] for sheet in sheets):
+                return {
+                    "ok": False,
+                    "error": "没有表格数据。content 需为 {\"sheets\": [{\"name\", \"data\": [[...]]}]} 或表格文本。",
+                }
+            await self.office_gen._generate_excel(out_path, {**payload, "sheets": sheets})
             self._register_output(out_path)
             return {"ok": True, "filename": out_path.name, "size": out_path.stat().st_size}
 
-        if file_type in {"ppt", "pptx"}:
-            if not filename.lower().endswith(".pptx"):
-                filename = f"{filename or 'presentation'}.pptx"
+        if office_suffix == ".pptx":
+            filename = _with_suffix(filename, ".pptx", "presentation")
             out_path = _safe_child(self.outputs_dir, filename)
             if isinstance(content, str):
                 try:
@@ -922,6 +1252,15 @@ class FileLocalToolbox:
                         payload = parsed
                     elif isinstance(parsed, list) and parsed and all(isinstance(x, dict) for x in parsed):
                         payload = {"slides": parsed}
+                    elif isinstance(parsed, list) and parsed:
+                        payload = {
+                            "slides": [
+                                item
+                                if isinstance(item, dict)
+                                else {"title": "", "content": [str(item)]}
+                                for item in parsed
+                            ]
+                        }
                     else:
                         payload = self.office_gen._parse_ppt_content(content)
                 except json.JSONDecodeError:
@@ -930,32 +1269,120 @@ class FileLocalToolbox:
                 payload = content
             else:
                 payload = {"slides": [{"title": "演示文稿", "content": [str(content)]}]}
-            await self.office_gen._generate_powerpoint(out_path, payload)
+            slides = payload.get("slides")
+            if not isinstance(slides, list) or not slides:
+                fields = ("subtitle", "content", "bullets", "points", "body", "rows")
+                slides = [payload] if any(payload.get(key) for key in fields) else []
+            if not slides:
+                return {
+                    "ok": False,
+                    "error": "没有幻灯片内容。content 需为 {\"slides\": [{\"title\", \"content\": [...]}]} 或纯文本。",
+                }
+            title = str(payload.get("title") or "").strip()
+            if slides[0] is not payload and title:
+                titles = {
+                    str(slide.get("title") or "").strip()
+                    for slide in slides
+                    if isinstance(slide, dict)
+                }
+                if title not in titles:
+                    cover = {"type": "title_slide", "title": title, "subtitle": payload.get("subtitle")}
+                    slides = [cover, *slides]
+            await asyncio.to_thread(
+                lambda: write_pptx(
+                    out_path, slides, font=self.default_font, base_dir=self.outputs_dir
+                )
+            )
             self._register_output(out_path)
-            return {"ok": True, "filename": out_path.name, "size": out_path.stat().st_size}
+            return await self._written(out_path, slides)
 
         # Plain text / markdown / csv / json / html
-        ext_map = {
-            "txt": ".txt",
-            "text": ".txt",
-            "md": ".md",
-            "markdown": ".md",
-            "csv": ".csv",
-            "json": ".json",
-            "html": ".html",
-        }
-        ext = ext_map.get(file_type, "")
-        if ext and not filename.lower().endswith(ext):
-            filename = f"{filename or 'output'}{ext}"
+        # "总结.v2" as md becomes "总结.v2.md": only a known extension replaces the asked one.
+        if not is_text or (file_type in _TEXT_TYPES and named not in TEXT_SUFFIXES) or (
+            named != text_suffix and text_suffix not in {".txt", ".md", ".html"}
+        ):
+            filename = _with_suffix(filename, text_suffix, "output")
         out_path = _safe_child(self.outputs_dir, filename or "output.txt")
+        if out_path.suffix.lower() == ".csv":
+            content = _csv_text(content)
         text_body = (
             json.dumps(content, ensure_ascii=False, indent=2)
             if isinstance(content, (dict, list))
             else str(content)
         )
-        await asyncio.to_thread(out_path.write_text, text_body, "utf-8")
+        # Excel reads a CSV file without a byte order mark in the system code page.
+        encoding = "utf-8-sig" if out_path.suffix.lower() == ".csv" else "utf-8"
+        await asyncio.to_thread(out_path.write_text, text_body.lstrip("\ufeff"), encoding)
         self._register_output(out_path)
         return {"ok": True, "filename": out_path.name, "size": out_path.stat().st_size}
+
+    async def _written(self, path: Path, payload: Any) -> dict[str, Any]:
+        """Report a new Word or PPT file and any text that did not get into it.
+
+        Models invent field names; without this the text under them would be lost
+        while the tool reports success.
+        """
+
+        def missing() -> list[str]:
+            def plain(text: str) -> str:
+                return re.sub(r"\s+", "", clean_text(text))
+
+            if path.suffix == ".docx":
+                # Unlike read_file, this covers boxes inside columns.
+                import html
+                import zipfile
+
+                with zipfile.ZipFile(path) as archive:
+                    xml = archive.read("word/document.xml").decode("utf-8")
+                text = html.unescape("".join(re.findall(r"<w:t(?: [^>]*)?>([^<]*)<", xml)))
+            else:
+                text = "".join(self._file_text(path))
+            written = plain(text)
+            pictures = re.findall(r"\[图片未找到：[^\]]*\]", text)
+
+            def lost(line: str) -> bool:
+                # A long line may continue on the next slide or table row, so some of
+                # its pieces may be cut.
+                line = plain(line)
+                pieces = [line[index : index + 10] for index in range(0, len(line), 10)]
+                return sum(piece in written for piece in pieces) * 2 < len(pieces) + 1
+
+            return pictures + [
+                line.strip()[:60]
+                for text in _payload_texts(payload)
+                for line in text.splitlines()
+                if line.strip() and lost(line)
+            ]
+
+        result = {"ok": True, "filename": path.name, "size": path.stat().st_size}
+        absent = await asyncio.to_thread(missing)
+        if absent:
+            result["missing_text"] = absent[:10]
+            result["note"] = (
+                f"有 {len(absent)} 处文字或图片没有写入文件，可能是字段名不受支持或图片路径有误。"
+                "请改用工具说明中的字段，以相同文件名重新创建。"
+            )
+        return result
+
+    def _write_word(self, path: Path, payload: dict[str, Any]) -> None:
+        """Write a simple Word file without the Node renderer."""
+        metadata = payload.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        if payload.get("blocks"):
+            # Accept the same field aliases as add_blocks.
+            try:
+                payload = {**payload, "blocks": normalize_raw_block_payloads(payload["blocks"])}
+            except ValueError as exc:
+                logger.debug("Could not normalize Word blocks: %s", exc)
+        write_docx(
+            path,
+            {**payload, "title": payload.get("title") or metadata.get("title")},
+            font=self.default_font,
+            theme=_normalize_theme_name(
+                metadata.get("theme_name") or self.config.get("word_theme") or ""
+            ),
+            base_dir=self.outputs_dir,
+        )
 
     async def _tool_create_document(self, args: dict[str, Any]) -> dict[str, Any]:
         fmt = str(args.get("format") or "word").strip().lower()
@@ -1000,16 +1427,33 @@ class FileLocalToolbox:
         doc = self.doc_store.finalize_document(req)
         return {"ok": True, "document_id": doc.document_id, "status": str(doc.status)}
 
+    def _export_path(self, owner: str, filename: str, *, chosen: bool = False) -> Path:
+        """Return where a document or workbook is saved.
+
+        Exporting it again replaces its own file. Another document with the same title
+        gets a new name, unless the model chose the name to replace a file.
+        """
+        if chosen:
+            return _safe_child(self.outputs_dir, filename)
+        key = (owner, filename.lower())
+        if key not in self._export_paths:
+            # A path stays reserved even if its first export failed.
+            self._export_paths[key] = _unique_output_path(
+                self.outputs_dir, filename, set(self._export_paths.values())
+            )
+        return self._export_paths[key]
+
     async def _tool_export_document(self, args: dict[str, Any]) -> dict[str, Any]:
         doc_id = str(args.get("document_id") or "").strip()
         out_name = str(args.get("output_filename") or args.get("output_name") or "").strip()
         doc = self.doc_store.require_document(doc_id)
         ext = ".pptx" if doc.format == "ppt" else ".docx"
-        if not out_name:
+        chosen = bool(out_name)
+        if not chosen:
             out_name = sanitize_upload_name(doc.metadata.title or doc_id, fallback=doc_id)
         if not out_name.lower().endswith(ext):
             out_name += ext
-        out_path = _safe_child(self.outputs_dir, out_name)
+        out_path = self._export_path(doc_id, out_name, chosen=chosen)
 
         if self._node_backend.is_available():
             try:
@@ -1036,7 +1480,9 @@ class FileLocalToolbox:
                 logger.warning("Structured Node export failed, using Python fallback: %s", exc)
 
         final_path = await asyncio.to_thread(
-            _render_document_python_fallback, doc, out_path, self.default_font
+            lambda: write_document(
+                doc, out_path, font=self.default_font, base_dir=self.outputs_dir
+            )
         )
         self._register_output(final_path)
         return {
@@ -1049,8 +1495,11 @@ class FileLocalToolbox:
     async def _tool_create_workbook(self, args: dict[str, Any]) -> dict[str, Any]:
         title = str(args.get("title") or "未命名工作簿")
         payload: dict[str, Any] = {"title": title}
-        if args.get("filename"):
-            payload["filename"] = sanitize_upload_name(str(args["filename"]), fallback="workbook.xlsx")
+        payload["filename"] = _with_suffix(
+            sanitize_upload_name(str(args.get("filename") or title), fallback="workbook"),
+            ".xlsx",
+            "workbook",
+        )
         req = CreateWorkbookRequest.model_validate(payload)
         wb = self.wb_store.create_workbook(req)
         raw_sheets = args.get("sheets")
@@ -1074,25 +1523,55 @@ class FileLocalToolbox:
         }
         if args.get("start_row") is not None:
             payload["start_row"] = int(args["start_row"])
+        else:
+            # Batches without a row number follow each other instead of overwriting.
+            existing = self.wb_store.require_workbook(payload["workbook_id"]).get_sheet(sheet)
+            payload["start_row"] = len(existing.rows) + 1 if existing else 1
         req = WriteRowsRequest.model_validate(payload)
         wb = self.wb_store.write_rows(req)
-        return {"ok": True, "workbook_id": wb.workbook_id, "sheet_name": req.sheet}
+        last_row = req.start_row + len(req.rows) - 1
+        return {
+            "ok": True,
+            "workbook_id": wb.workbook_id,
+            "sheet_name": req.sheet,
+            "written_rows": f"{req.start_row}-{last_row}",
+            "next_row": len(wb.get_sheet(req.sheet).rows) + 1,
+        }
 
     async def _tool_export_workbook(self, args: dict[str, Any]) -> dict[str, Any]:
         wb_id = str(args.get("workbook_id") or "").strip()
         out_name = str(args.get("output_filename") or args.get("output_name") or "").strip()
         if out_name and not out_name.lower().endswith(".xlsx"):
             out_name += ".xlsx"
-        req = ExportWorkbookRequest.model_validate(
-            {
-                "workbook_id": wb_id,
-                **({"output_name": sanitize_upload_name(out_name)} if out_name else {}),
-            }
+        workbook = self.wb_store.require_workbook(wb_id)
+        out_path = self._export_path(
+            wb_id,
+            sanitize_upload_name(out_name or workbook.metadata.preferred_filename),
+            chosen=bool(out_name),
         )
-        _, exported_path = await asyncio.to_thread(self.wb_store.export_workbook, req)
+        req = ExportWorkbookRequest.model_validate(
+            {"workbook_id": wb_id, "output_name": out_path.name}
+        )
+        _, exported_path = await asyncio.to_thread(self._export_typed_workbook, req)
         final_path = Path(exported_path)
         self._register_output(final_path)
         return {"ok": True, "filename": final_path.name, "size": final_path.stat().st_size}
+
+    def _export_typed_workbook(self, req: ExportWorkbookRequest) -> tuple[Any, Any]:
+        """Export with numeric text stored as numbers.
+
+        A column is judged as a whole, so this waits until all batches are written.
+        """
+        sheets = self.wb_store.require_workbook(req.workbook_id).worksheets
+        originals = [(sheet, sheet.rows) for sheet in sheets]
+        try:
+            for sheet, rows in originals:
+                sheet.rows = _typed_rows(rows)
+            return self.wb_store.export_workbook(req)
+        except Exception:
+            for sheet, rows in originals:
+                sheet.rows = rows
+            raise
 
     async def _tool_execute_excel_script(self, args: dict[str, Any]) -> dict[str, Any]:
         if not self.excel_script_enabled:
@@ -1189,10 +1668,10 @@ class FileLocalToolbox:
         return None
 
     def _pdf_to_ppt_sync(self, pdf_path: Path) -> Path:
-        import fitz
         from pptx import Presentation
         from pptx.util import Inches
 
+        fitz = import_pymupdf()
         prs = Presentation()
         blank = prs.slide_layouts[6]
         doc = fitz.open(str(pdf_path))
@@ -1200,8 +1679,9 @@ class FileLocalToolbox:
             # Slides take the first page's proportions, so portrait pages stay undistorted.
             first = doc[0].rect
             longest = max(first.width, first.height) or 1
-            prs.slide_width = Inches(13.333 * first.width / longest)
-            prs.slide_height = Inches(13.333 * first.height / longest)
+            # PowerPoint accepts no side below one inch.
+            prs.slide_width = Inches(max(1, 13.333 * first.width / longest))
+            prs.slide_height = Inches(max(1, 13.333 * first.height / longest))
             for idx, page in enumerate(doc[:50]):
                 pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
                 tmp_png = self.task_dir / f"_pdf_slide_{idx}.png"
