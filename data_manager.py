@@ -16,29 +16,36 @@ class DataManager:
         config: Any,
         video_config: Any = None,
         audio_config: Any = None,
+        text_config: Any = None,
     ):
         self.data_dir = Path(data_dir)
         self.config = config
         self.video_config = video_config or {}
         self.audio_config = audio_config or {}
+        self.text_config = text_config or {}
         self._stats_lock = asyncio.Lock()
+        self._portrait_lock = asyncio.Lock()
 
         self.daily_stats_file = self.data_dir / "daily_stats.json"
+        self.portraits_file = self.data_dir / "portraits.json"
 
         # [Fix] 确保数据目录存在
         if not self.data_dir.exists():
             self.data_dir.mkdir(parents=True, exist_ok=True)
 
         self.daily_stats: dict[str, Any] = {}
+        self.portraits: dict[str, Any] = {}
         self.prompt_map: dict[str, str] = {}
         self.video_prompt_map: dict[str, str] = {}
         self.audio_prompt_map: dict[str, str] = {}
+        self.text_prompt_map: dict[str, str] = {}
 
     async def initialize(self):
         if not self.daily_stats_file.exists():
             self.daily_stats = {"date": "", "users": {}, "groups": {}}
         else:
             await self._load_json(self.daily_stats_file, "daily_stats")
+        await self._load_json(self.portraits_file, "portraits")
 
         self.reload_prompts()
 
@@ -69,6 +76,7 @@ class DataManager:
             (self.config, self.prompt_map),
             (self.video_config, self.video_prompt_map),
             (self.audio_config, self.audio_prompt_map),
+            (self.text_config, self.text_prompt_map),
         ):
             prompt_map.clear()
             prompt_list = config.get("prompt_list", [])
@@ -81,6 +89,21 @@ class DataManager:
 
     def get_prompt(self, key: str) -> str | None:
         return self.prompt_map.get(key)
+
+    def get_portrait(self, user_id: str) -> dict | None:
+        """Return the member's latest saved analysis, ignoring damaged entries."""
+        saved = (
+            self.portraits.get(user_id) if isinstance(self.portraits, dict) else None
+        )
+        return saved if isinstance(saved, dict) and saved.get("text") else None
+
+    async def save_portrait(self, user_id: str, portrait: dict):
+        """Replace the member's saved analysis."""
+        async with self._portrait_lock:
+            if not isinstance(self.portraits, dict):
+                self.portraits = {}
+            self.portraits[user_id] = portrait
+            await self._save_json(self.portraits_file, self.portraits)
 
     async def record_usage(self, uid: str, gid: str | None, kind: str = "image"):
         async with self._stats_lock:

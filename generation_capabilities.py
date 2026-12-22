@@ -150,6 +150,7 @@ FILE = {
     "top_p": number("采样概率", 0, 1, (0.5, 0.9, 1)),
     "max_tokens": number("最大输出 token", 1, 65536, integer=True),
 }
+TEXT = {key: FILE[key] for key in ("temperature", "top_p", "max_tokens")}
 
 
 def supplied(values: dict) -> dict:
@@ -411,8 +412,11 @@ def parameter_specs(
     elif kind == "file":
         specs = dict(FILE)
         all_specs = FILE
+    elif kind == "text":
+        specs = dict(TEXT)
+        all_specs = TEXT
     else:
-        raise VideoError("媒体类型必须为 image、video、audio 或 file。")
+        raise VideoError("媒体类型必须为 text、image、video、audio 或 file。")
     if mode == "custom_endpoint" and kind in {"video", "audio"}:
         template = str(config.get("custom_body_template", ""))
         aliases = {"aspect_ratio": "ratio", "response_format": "format"}

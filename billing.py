@@ -40,6 +40,7 @@ REQUEST_NAMES = {
     "model",
 }
 USAGE_NAMES = {"seconds", "input_tokens", "output_tokens", "total_tokens"}
+INSUFFICIENT_BALANCE = "用户余额不足；请发送“/AI余额”查询，或发送“/AI充值 xxxxxx”进行充值（中间记得加空格，否则充值失败，需迅速撤回重试）。"
 INTERRUPTED_NOTE = "插件重载或中断，任务判定为失败，本次不扣费"
 CURRENT: ContextVar = ContextVar("aigen_billing", default=None)
 
@@ -519,9 +520,7 @@ class BillingStore:
                 "SELECT amount FROM balances WHERE owner=?", (owner,)
             ).fetchone()[0]
             if balance <= 0 or (expected is not None and balance < expected):
-                raise BillingError(
-                    "用户余额不足；请发送“/AI余额”查询，或发送“/AI充值 xxxxxx”进行充值（中间记得加空格，否则充值失败，需迅速撤回重试）。"
-                )
+                raise BillingError(INSUFFICIENT_BALANCE)
             db.execute(
                 "INSERT INTO orders(id,owner,model,media,reserved,status,details) VALUES(?,?,?,?,0,'running',?)",
                 (
@@ -845,6 +844,26 @@ class BillingService:
         if expected == 0:
             return None
         return expression, values, expected, dict(rule)
+
+    def check_funds(self, event, media: str, config: dict):
+        """Reject an unpayable request before slow, unbilled preparation.
+
+        Args:
+            event: AstrBot user identity.
+            media: Requested media family.
+            config: Effective route and model.
+
+        Raises:
+            BillingError: If the model is charged and the balance is too low.
+        """
+        quote = self.quote(
+            media, config, {"characters": 0, "images": 0, "audios": 0, "videos": 0}
+        )
+        if quote is None:
+            return
+        available, _held = self.store.balance(self.owner(event))
+        if available <= 0 or (quote[2] is not None and available < quote[2]):
+            raise BillingError(INSUFFICIENT_BALANCE)
 
 
 def modality_tokens(details, modality: str):

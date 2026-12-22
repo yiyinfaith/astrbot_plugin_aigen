@@ -336,6 +336,8 @@ def _detect_image_mime(raw: bytes) -> str:
 class FileApiManager(VideoApiManager):
     """Run file generation/processing via model built-in tools or local Office/PDF tools."""
 
+    label = "生文件"
+
     def __init__(self, config: dict, data_dir: Path):
         super().__init__(
             {k: v for k, v in (config or {}).items() if v is not None},
@@ -357,7 +359,7 @@ class FileApiManager(VideoApiManager):
             or parsed.username
             or parsed.password
         ):
-            raise VideoError("请配置完整的生文件 HTTP(S) 接口地址。")
+            raise VideoError(f"请配置完整的{self.label} HTTP(S) 接口地址。")
         if mode == "custom_endpoint":
             return base
         root = parsed.path.rstrip("/")
@@ -378,7 +380,7 @@ class FileApiManager(VideoApiManager):
                 return urlunsplit((parsed.scheme, parsed.netloc, root + path, "alt=sse", ""))
             path = f"/v1beta/models/{quote(model, safe='')}:generateContent"
         else:
-            raise VideoError(f"不支持的生文件接口模式：{mode}")
+            raise VideoError(f"不支持的{self.label}接口模式：{mode}")
         return urlunsplit((parsed.scheme, parsed.netloc, root + path, "", ""))
 
     def prepare(
@@ -496,14 +498,14 @@ class FileApiManager(VideoApiManager):
             track(status=response.status)
             if 300 <= response.status < 400:
                 raise VideoHttpError(
-                    f"生文件接口返回意外重定向（HTTP {response.status}），请检查接口地址配置。",
+                    f"{self.label}接口返回意外重定向（HTTP {response.status}），请检查接口地址配置。",
                     response.status,
                 )
             raw_text = await read_api_response(response)
             if response.status >= 400:
                 detail = concise_error_detail(raw_text.replace(key, "[redacted]"))
                 raise VideoHttpError(
-                    f"生文件接口错误（HTTP {response.status}）：{detail}",
+                    f"{self.label}接口错误（HTTP {response.status}）：{detail}",
                     response.status,
                 )
             content_type = str(response.headers.get("Content-Type") or "").lower()
@@ -514,11 +516,11 @@ class FileApiManager(VideoApiManager):
                 data = json.loads(raw_text)
             except ValueError as exc:
                 raise VideoError(
-                    "生文件接口返回了非 JSON 响应："
+                    f"{self.label}接口返回了非 JSON 响应："
                     + concise_error_detail(raw_text[:200])
                 ) from exc
             if not isinstance(data, dict):
-                raise VideoError("生文件接口返回格式异常（非 JSON 对象）。")
+                raise VideoError(f"{self.label}接口返回格式异常（非 JSON 对象）。")
             return data
 
     @staticmethod
@@ -549,7 +551,7 @@ class FileApiManager(VideoApiManager):
                     delta_texts.append(obj["delta"])
                 elif etype in {"error", "response.failed"}:
                     err = obj.get("error") or (obj.get("response") or {}).get("error") or obj
-                    raise VideoError(f"生文件流式接口返回错误：{concise_error_detail(err)}")
+                    raise VideoError(f"流式接口返回错误：{concise_error_detail(err)}")
             for obj in reversed(chunks):
                 if isinstance(obj.get("response"), dict) and obj.get("type") in {
                     "response.completed",

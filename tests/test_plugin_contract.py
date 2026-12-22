@@ -78,6 +78,7 @@ class PluginContractTest(unittest.TestCase):
             set(schema),
             {
                 "global_settings",
+                "text_settings",
                 "image_settings",
                 "video_settings",
                 "audio_settings",
@@ -103,6 +104,7 @@ class PluginContractTest(unittest.TestCase):
             visible,
             [
                 "global_settings",
+                "text_settings",
                 "image_settings",
                 "video_settings",
                 "audio_settings",

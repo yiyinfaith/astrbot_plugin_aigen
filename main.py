@@ -42,6 +42,14 @@ from .audio_router import (
 from .billing import BillingError, BillingService, billed_call
 from .billing_commands import COMMANDS as BILLING_COMMANDS
 from .billing_commands import handle_command
+from .chat_history import (
+    ChatHistory,
+    build_material,
+    member_profile,
+    mentioned_user,
+    plain_text,
+    supports_history,
+)
 from .config_manager import media_attempts, media_config
 from .data_manager import DataManager
 from .file_api_manager import FileApiManager, FileResult
@@ -73,6 +81,7 @@ from .generation_params import (
 from .image_manager import ImageManager
 from .image_router import select_image_route
 from .model_capabilities import allows, has_range
+from .text_api_manager import TextApiManager
 from .utils import (
     extract_image_urls_from_text,
     friendly_generation_error,
@@ -111,6 +120,7 @@ class ImageGeneratorPlugin(Star):
         self.finance = FinanceStore(self.billing.store)
         self.billing.finance = self.finance
         self._finance_api = FinanceWebUI(context, self.finance)
+        self.text_conf = media_config(config, "text")
         self.conf = media_config(config, "image")
         self.video_conf = media_config(config, "video")
         self.audio_conf = media_config(config, "audio")
@@ -120,7 +130,7 @@ class ImageGeneratorPlugin(Star):
             if not self.audio_conf.get(name):
                 self.audio_conf[name] = self.video_conf.get(name, "")
         self.data_mgr = DataManager(
-            data_dir, self.conf, self.video_conf, self.audio_conf
+            data_dir, self.conf, self.video_conf, self.audio_conf, self.text_conf
         )
         self.img_mgr = ImageManager(self.conf)
         self.api_mgr = ApiManager(self.conf)
@@ -128,6 +138,9 @@ class ImageGeneratorPlugin(Star):
         self.video_mgr = VideoApiManager(self.video_conf, data_dir)
         self.audio_mgr = AudioApiManager(self.audio_conf, data_dir)
         self.file_mgr = FileApiManager(self.file_conf, data_dir)
+        self.text_mgr = TextApiManager(self.text_conf, data_dir, context)
+        self.chat_history = ChatHistory(self.text_conf)
+        self._text_busy: set[tuple[str, str, str]] = set()
         self._cleanup_task = None
         self._llm_last_call: dict[tuple[str, str, str], float] = {}
         self._video_collections: dict[tuple[str, str, str], dict] = {}
@@ -151,11 +164,11 @@ class ImageGeneratorPlugin(Star):
                         mapping[model] = dict(ranges)
             except Exception:  # noqa: BLE001
                 logger.exception("Could not load model capability ranges")
-        for name in ("conf", "video_conf", "audio_conf", "file_conf"):
+        for name in ("text_conf", "conf", "video_conf", "audio_conf", "file_conf"):
             config = getattr(self, name, None)
             if isinstance(config, dict):
                 config["_model_capabilities"] = mapping
-        for mgr_name in ("audio_mgr", "file_mgr"):
+        for mgr_name in ("text_mgr", "audio_mgr", "file_mgr"):
             manager = getattr(self, mgr_name, None)
             if isinstance(getattr(manager, "config", None), dict):
                 manager.config["_model_capabilities"] = mapping
@@ -200,6 +213,7 @@ class ImageGeneratorPlugin(Star):
             self.video_mgr,
             getattr(self, "audio_mgr", None),
             getattr(self, "file_mgr", None),
+            getattr(self, "text_mgr", None),
         ):
             session = getattr(manager, "_session", None)
             if session is not None and not session.closed:
@@ -947,6 +961,13 @@ class ImageGeneratorPlugin(Star):
             if result:
                 yield event.chain_result(result)
             return
+        text_request = self._resolve_text_command(event, raw_text, has_prefix)
+        if text_request is not None and (has_prefix or not collection):
+            event.stop_event()
+            result = await self._run_text_request(event, text_request)
+            if result:
+                yield event.chain_result(result)
+            return
         image_start = self._resolve_preset_prompt(raw_text, "image")
         if has_prefix and (
             any(
@@ -1109,6 +1130,269 @@ class ImageGeneratorPlugin(Star):
             )
         if result:
             yield event.chain_result(result)
+
+    def _resolve_text_command(
+        self, event: AstrMessageEvent, raw: str, has_prefix: bool
+    ) -> dict[str, str] | None:
+        """Match /生文字 or a text preset at the start of a message.
+
+        Without an AstrBot prefix a preset only matches when the message holds
+        nothing but the keyword, an @mention and an optional round count, so
+        ordinary conversation never starts a paid analysis.
+
+        Args:
+            event: Incoming AstrBot message event.
+            raw: Normalized message text.
+            has_prefix: Whether the message carried a command prefix or @bot.
+
+        Returns:
+            The preset, target member, round count and extra text, or None.
+        """
+        conf = getattr(self, "text_conf", {})
+        presets = getattr(self.data_mgr, "text_prompt_map", {})
+        prefixes = conf.get("extra_prefix", [])
+        if isinstance(prefixes, str):
+            prefixes = [prefixes]
+        custom = {"生文字", *(str(p).strip().lstrip("/") for p in prefixes or [])}
+        text = self._remove_mention_prefix(self._clean_message(raw))
+        name = next(
+            (
+                key
+                for key in sorted(custom | set(presets), key=len, reverse=True)
+                if key
+                and text.startswith(key)
+                and (len(text) == len(key) or text[len(key)].isspace())
+            ),
+            None,
+        )
+        if name is None:
+            return None
+        is_custom = name in custom
+        if not conf.get("enabled", True) and not (is_custom and has_prefix):
+            return None
+        if not has_prefix and conf.get(
+            "custom_prompt_need_prefix" if is_custom else "preset_need_prefix",
+            is_custom,
+        ):
+            return None
+        target = mentioned_user(event, self._bot_id(event))
+        # Typed segments exclude the "@nickname(id)" text added by the adapter.
+        typed = plain_text(event)
+        extra = typed.partition(name)[2] if name in typed else text[len(name) :]
+        extra = extra.strip()
+        rounds = ""
+        if target or not is_custom:
+            words = extra.split()
+            if words and words[-1].isdecimal():
+                rounds = words[-1]
+                extra = extra[: -len(rounds)].strip()
+        if not is_custom and (
+            (extra and not (has_prefix and target)) or not (target or has_prefix)
+        ):
+            return None
+        return {
+            "preset": "自定义" if is_custom else name,
+            "prompt": extra if is_custom else presets[name],
+            "extra": "" if is_custom else extra,
+            "target": target,
+            "rounds": rounds,
+        }
+
+    @staticmethod
+    def _name_set(value: Any) -> set[str]:
+        """Read a list setting that may have been saved as one string."""
+        if isinstance(value, str):
+            value = re.split(r"[\s,，]+", value)
+        return {str(item).strip() for item in value or [] if str(item).strip()}
+
+    async def _run_text_request(
+        self, event: AstrMessageEvent, request: dict[str, str]
+    ) -> list[Any]:
+        """Check permissions, then run one text request per user at a time."""
+        if error := self._register_user(event):
+            return [Plain(error)]
+        conf, preset, target = self.text_conf, request["preset"], request["target"]
+        if not conf.get("enabled", True):
+            return [Plain("生文字功能已关闭。")]
+        if preset == "自定义":
+            if not request["prompt"]:
+                return [
+                    Plain(
+                        "用法：/生文字 <提示词>；同时 @群友 可按提示词分析其聊天记录，末尾可加查询轮数。"
+                    )
+                ]
+        elif not target:
+            return [Plain(f"用法：{preset} @群友 [查询轮数]")]
+        elif (
+            preset in self._name_set(conf.get("admin_presets"))
+            and not event.is_admin()
+        ):
+            return [Plain(f"预设“{preset}”仅管理员可用。")]
+        if target:
+            if target in self._name_set(conf.get("protected_user_ids")):
+                return [Plain("该用户在保护名单中，不允许查询。")]
+            if not supports_history(event):
+                return [Plain("分析聊天记录目前仅支持 QQ（OneBot）群聊。")]
+        key = self._video_session_key(event)
+        if key in self._text_busy:
+            return [Plain("已有文字生成任务正在运行，请等待结果，勿重复提交。")]
+        self._text_busy.add(key)
+        task = asyncio.current_task()
+        self._video_generation_tasks.add(task)
+        try:
+            return await self._generate_text(event, request)
+        finally:
+            self._text_busy.discard(key)
+            self._video_generation_tasks.discard(task)
+
+    async def _generate_text(
+        self, event: AstrMessageEvent, request: dict[str, str]
+    ) -> list[Any]:
+        """Collect the member's messages if needed, then bill and generate once."""
+        self._refresh_model_capabilities()
+        preset, target = request["preset"], request["target"]
+        progress = str(
+            self.text_conf.get("generating_msg_template")
+            or "✍️ 收到请求，正在生成 [{preset}]..."
+        )
+        if preset == "自定义":
+            progress = progress.replace(" [{preset}]", "").replace("[{preset}]", "")
+        progress = progress.replace("{preset}", "" if preset == "自定义" else preset)
+        billing = getattr(self, "billing", None)
+        profile: dict[str, str] = {}
+        try:
+            effective = self.text_mgr.prepare(event.unified_msg_origin)
+            system, prompt = "", request["prompt"]
+            if target:
+                if billing:
+                    billing.check_funds(event, "text", effective)
+                await event.send(event.chain_result([Plain(progress)]))
+                profile = await member_profile(event, target)
+                history = await self.chat_history.collect(
+                    event, target, self.chat_history.rounds(request["rounds"])
+                )
+                if not history.texts:
+                    return [
+                        Plain(
+                            f"最近 {history.scanned} 条群消息中没有 {profile['nickname']} 的文字发言。"
+                            + (
+                                "本次已达查询时间上限，再次发送可继续向前查询。"
+                                if history.timed_out
+                                else ""
+                            )
+                        )
+                    ]
+                progress = (
+                    f"已从 {history.scanned} 条群消息中提取到 {profile['nickname']} "
+                    f"的 {len(history.texts)} 条发言"
+                    + ("（已达查询时间上限）" if history.timed_out else "")
+                    + "，正在分析..."
+                )
+                system = prompt.replace("{nickname}", profile["nickname"])
+                if request["extra"]:
+                    system += f"\n补充要求：{request['extra']}"
+                prompt = build_material(profile, history.texts)
+            length = len(system) + len(prompt)
+            self.text_mgr.check_length(effective, length)
+            result = await billed_call(
+                billing,
+                event,
+                "text",
+                effective,
+                {"characters": length, "images": 0, "audios": 0, "videos": 0},
+                lambda: self.text_mgr.generate(effective, system, prompt),
+                before_submit=lambda: event.send(event.chain_result([Plain(progress)])),
+            )
+        except BillingError as exc:
+            return [Plain(str(exc))]
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, VideoError):
+                logger.warning("Text generation failed: %s", exc)
+            else:
+                logger.exception("Text generation failed")
+            return [
+                Plain(
+                    friendly_generation_error(
+                        "文字", exc, "请稍后重试；问题持续时请联系管理员检查「生文字设置」。"
+                    )
+                )
+            ]
+        try:
+            await self.data_mgr.record_usage(
+                event.get_sender_id(), event.get_group_id(), "text"
+            )
+            if target:
+                await self.data_mgr.save_portrait(
+                    target,
+                    {
+                        "nickname": profile["nickname"],
+                        "preset": preset,
+                        "text": result.text,
+                        "time": int(datetime.now(timezone.utc).timestamp()),
+                    },
+                )
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not record text usage; delivering the answer")
+        text = result.text
+        if self.text_conf.get("show_model_info", False):
+            text += f"\n\n模型：{result.model}"
+        return [Plain(text)]
+
+    @filter.command("生文字", prefix_optional=False)
+    async def text_command(self, event: AstrMessageEvent):
+        """按提示词生成文字；同时 @群友 则分析其群聊记录。用法：/生文字 <提示词> [@群友] [查询轮数]。"""
+        event.stop_event()
+        request = self._resolve_text_command(
+            event, self._event_message_text(event), True
+        )
+        result = await self._run_text_request(event, request) if request else None
+        if result:
+            yield event.chain_result(result)
+
+    @filter.command("查看画像", prefix_optional=False)
+    async def view_portrait_command(self, event: AstrMessageEvent):
+        """查看群友最近一次的文字分析结果，不重新生成、不扣费。用法：/查看画像 @群友。"""
+        event.stop_event()
+        if error := self._register_user(event):
+            yield event.chain_result([Plain(error)])
+            return
+        target = mentioned_user(event, self._bot_id(event))
+        if not self.text_conf.get("enabled", True):
+            reply = "生文字功能已关闭。"
+        elif event.get_platform_name() != "aiocqhttp" or not target:
+            reply = "用法：/查看画像 @群友（仅支持 QQ 群聊）"
+        elif target in self._name_set(self.text_conf.get("protected_user_ids")):
+            reply = "该用户在保护名单中，不允许查询。"
+        elif not (saved := self.data_mgr.get_portrait(target)):
+            reply = "暂无该用户的画像记录。"
+        else:
+            name = saved.get("nickname") or target
+            reply = f"【{name}】的{saved.get('preset') or '画像'}\n{saved['text']}"
+        yield event.chain_result([Plain(reply)])
+
+    @filter.on_llm_request()
+    async def inject_portrait(self, event: AstrMessageEvent, req: Any):
+        """Add the speaker's saved portrait to the conversation when enabled."""
+        conf = self.text_conf
+        if (
+            not conf.get("enabled", True)
+            or not conf.get("inject_portrait", False)
+            or event.get_platform_name() != "aiocqhttp"
+        ):
+            return
+        uid = str(event.get_sender_id() or "")
+        saved = self.data_mgr.get_portrait(uid)
+        # A cloned persona is an instruction to imitate, not background facts.
+        if (
+            not saved
+            or "克隆" in str(saved.get("preset") or "")
+            or uid in self._name_set(conf.get("protected_user_ids"))
+        ):
+            return
+        req.system_prompt = (
+            f"{req.system_prompt or ''}\n\n### 当前对话用户的背景信息\n"
+            f"昵称：{saved.get('nickname') or uid}\n{saved['text']}\n"
+        )
 
     def _resolve_file_command(self, raw: str) -> tuple[str, str] | None:
         """Match a file generation command (/生文件 /生成文件 /文件 and the configured prefixes)."""

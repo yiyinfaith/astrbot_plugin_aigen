@@ -20,6 +20,7 @@ class ConfigSchemaTest(unittest.TestCase):
             set(self.schema),
             {
                 "global_settings",
+                "text_settings",
                 "image_settings",
                 "video_settings",
                 "audio_settings",

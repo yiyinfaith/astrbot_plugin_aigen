@@ -32,6 +32,7 @@ audio_router = importlib.import_module(PACKAGE + ".audio_router")
 file_api = importlib.import_module(PACKAGE + ".file_api_manager")
 file_inputs = importlib.import_module(PACKAGE + ".file_inputs")
 file_local = importlib.import_module(PACKAGE + ".file_local_tools")
+chat_history = importlib.import_module(PACKAGE + ".chat_history")
 file_router = importlib.import_module(PACKAGE + ".file_router")
 image_router = importlib.import_module(PACKAGE + ".image_router")
 capabilities = importlib.import_module(PACKAGE + ".generation_capabilities")
@@ -169,6 +170,17 @@ def plugin_class():
         "select_audio_route": audio_router.select_audio_route,
         "select_file_route": file_router.select_file_route,
         "FileApiManager": file_api.FileApiManager,
+        **{
+            name: getattr(chat_history, name)
+            for name in (
+                "ChatHistory",
+                "build_material",
+                "member_profile",
+                "mentioned_user",
+                "plain_text",
+                "supports_history",
+            )
+        },
         "FileResult": file_api.FileResult,
         "CollectedFile": file_inputs.CollectedFile,
         "collect_file_materials": file_inputs.collect_file_materials,
