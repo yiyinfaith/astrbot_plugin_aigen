@@ -11,8 +11,8 @@ AstrBot 的生文字、生图、生视频、生音频、生文件插件：按输
 ## 快速开始
 
 1. 安装插件后进入 **AstrBot WebUI → 插件 → AIGen → 配置**。
-2. 在 ✍️ 生文字 / 🎨 生图 / 🎬 生视频 / 🎵 生音频 / 📄 生文件 设置中选择接口格式，填写接口地址和 API Keys（生音频地址与 Keys 留空时跟随生视频）。
-3. 检查各「自动路由模型」中的模型 ID，留空的路线不会提交任务。
+2. 在 🌐 全局设置 中填写接口地址和 API Keys，所有板块共用。
+3. 展开 ✍️ 生文字 / 🎨 生图 / 🎬 生视频 / 🎵 生音频 / 📄 生文件 设置，选择接口格式并填写模型 ID。视频和音频按输入材料选择路线，没有填写模型的路线不会提交任务。
 4. 需要收费时，进入 **插件 → AIGen → 管理中心** 设置模型价格并生成卡密；不设置价格则全部免费。
 
 ## 用户命令
@@ -64,9 +64,9 @@ AstrBot 的生文字、生图、生视频、生音频、生文件插件：按输
 | `/生文字 <提示词> @群友` | 使用自己写的提示词分析 |
 | `/生文字 <提示词>` | 不读取聊天记录，直接生成文字，所有平台可用 |
 
-- 末尾加数字可指定查询轮数，如 `画像 @群友 50`；每轮 200 条群消息，范围 1–200。查询速度取决于 OneBot 协议端，达到「查询时间上限」（默认 60 秒）时用已取得的发言分析；在缓存时长内再次发送，会从停止的位置继续向前查询。
+- 末尾加数字可指定查询轮数，如 `画像 @群友 50`；每轮 200 条群消息，范围 1–200，默认 30 轮。查询速度取决于 OneBot 协议端，达到「查询时间上限」（默认 60 秒）时用已取得的发言分析；30 分钟内再次发送，会从停止的位置继续向前查询。
 - 不带 AstrBot 前缀时，消息只能包含关键词、@群友 和轮数；带前缀时可附加要求，如 `/画像 @群友 重点分析说话习惯`。
-- 同一个群的查询结果在缓存时长内共用，只保存在内存中。发送给模型的资料只有昵称、群名片、性别、签名和文字发言。
+- 同一个群的查询结果共用 30 分钟，只保存在内存中。发送给模型的资料只有昵称、群名片、性别、签名和文字发言。
 
 ### 图片
 
@@ -119,7 +119,7 @@ AstrBot 的生文字、生图、生视频、生音频、生文件插件：按输
 | `/生文件`（`/生成文件`、`/文件`） | 提示词 + 任意文档/数据文件/图片（支持混合） | 生成、整理或转换 Word / Excel / PPT / PDF；输出格式自动判断，或在 `/设置` 中指定（本地模式下纯格式互转走零 Token 直转） |
 
 - **双工具模式切换**（可在「📄 生文件设置」配置默认值，也可录入中通过 `/设置` 单次切换）：
-  - **模型内置工具（沙盒，`builtin`）**：直接把收集的文字、文档文件与图片传给配置的模型（如通过 [AVA](https://github.com/yiyinfaith/api-via-acp) 接入的 `gemini-4-hydrogen` 或支持代码执行沙盒的 Gemini/OpenAI 模型），由模型内置沙盒完成处理并返回文件附件、链接或分析文本。已作为附件发出的文件，其下载链接会从回复文字中去掉。单次请求的等待时间由「【网络】生文件请求超时」控制（默认 600 秒），不受全局请求超时影响。
+  - **模型内置工具（沙盒，`builtin`）**：直接把收集的文字、文档文件与图片传给配置的模型（如通过 [AVA](https://github.com/yiyinfaith/api-via-acp) 接入的 `gemini-4-hydrogen` 或支持代码执行沙盒的 Gemini/OpenAI 模型），由模型内置沙盒完成处理并返回文件附件、链接或分析文本。已作为附件发出的文件，其下载链接会从回复文字中去掉。单次请求最长等待 600 秒，不受全局请求超时影响。
   - **本地工具（`local`）**：由配置的模型通过多轮 Function Calling 调用内置本地引擎（Node 结构化 Word/PPT 渲染器、`python-docx`、`openpyxl`、`python-pptx`、LibreOffice Office→PDF、`pdf2docx` / `pdfplumber` / `PyMuPDF` PDF→Office 与首页预览图）；仅上传文档且仅做纯格式互转时直接本地零 Token 执行。
 - **依赖与 PDF 系统环境安装**：
   - **Python 依赖自动安装**：`python-docx`、`openpyxl`、`python-pptx`、`xlrd`、`pandas`、`pdfplumber`、`pdf2docx`、`pymupdf`（以及 Windows 下的 `docx2pdf` / `pywin32`）均已写入 `requirements.txt`，安装或更新插件时由 AstrBot 自动安装，无需手动 `pip install`。
@@ -135,34 +135,69 @@ AstrBot 的生文字、生图、生视频、生音频、生文件插件：按输
 
 ## 配置教程
 
+配置页的六个分组默认收起，点击标题展开。暂时用不到的设置不显示，满足条件后才会出现，例如开启代理后显示代理地址，选择本地工具模式后显示 Word 和 Excel 设置。
+
+### 全局设置
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `base_url`、`api_keys` | 空 | 所有板块共用的接口地址和 Key，每行一个 Key。板块或路线中填写了自己的值时优先使用。直连 Google 官方时地址填写 `https://generativelanguage.googleapis.com` |
+| `custom_prompt_need_prefix` | 开 | `/生图` 等指令需要 AstrBot 前缀 |
+| `preset_need_prefix` | 关 | 文字、图片和视频预设需要 AstrBot 前缀 |
+| `collection_timeout_seconds` | 120 | 视频、音频和文件的材料收集时限（秒） |
+| `poll_timeout` | 900 | 视频和音频任务的最长等待时间（秒），超时显示任务 ID |
+| `timeout` | 120 | 单次 HTTP 请求和图片下载超时（秒）；生文字固定为 300 秒，生文件固定为 600 秒 |
+| `use_stream` | 关 | 使用流式请求，避免网关因长时间没有数据而断开 |
+| `gemini_stream_openai_compat` | 关 | Gemini 流式生图改由 New API 网关的 Chat Completions 接口提交（开启流式后显示） |
+| `use_proxy`、`proxy_url` | 关 | 使用代理及代理地址（开启代理后显示） |
+| `llm_cooldown_seconds` | 60 | 函数工具的冷却时间（秒），0 为不限制 |
+| `show_model_info` | 关 | 在结果提示中显示模型名称 |
+| `help_text` | 通用说明 | `/AI帮助` 显示的文本 |
+
+各板块的接口地址和 Key 都可以留空。`custom_endpoint` 模式中，生文字、生图和生文件需要在自己的板块填写完整请求路径。
+
+以下为固定值，无需配置：下载和发送各最多尝试 2 次，生成的文件保留 24 小时，单个视频不超过 100 MB，单个音频不超过 50 MB。
+
 ### 触发前缀与预设
 
-- **前缀开关**：「需要 AstrBot 前缀」开启时须发 `/生图 猫` 或 @机器人；关闭后直接发 `生图 猫` 也能触发。
+- **前缀开关**：开启时须发 `/生图 猫` 或 @机器人；关闭后直接发 `生图 猫` 也能触发。`视频`、`音频`、`文件` 是日常用词，作为简写时始终需要前缀；音频预设会启动录入，也始终需要前缀。
 - **预设列表**：每行一条 `关键词:完整提示词`，例如 `手办化:将图片中的人物制作成精致的 PVC 手办，放在桌面上`。图片、视频、音频的预设分开保存。
 - **文字预设**：格式相同，提示词中的 `{nickname}` 会替换为群友昵称；每条预设写成一行。
-- **自定义前缀**：在 `extra_prefix` 中添加，如 `画画`、`做视频`；内置的 `/生文字`、`/生图`、`/生视频`、`/生音频` 始终可用。
 
 ### 生文字设置
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `enabled` | 开 | 启用生文字 |
 | `interface_mode` | `openai_chat` | `openai_chat`、`openai_response`、`gemini_official`、`custom_endpoint` |
-| `base_url`、`api_keys`、`model` | 空 | 接口地址、Key 和模型 ID，必填（Gemini 官方模式地址可留空） |
-| `extra_prefix` | `生文字` | 自定义提示词前缀 |
-| `custom_prompt_need_prefix` | 开 | `/生文字` 需要 AstrBot 前缀 |
-| `preset_need_prefix` | 关 | 预设关键词需要 AstrBot 前缀 |
-| `generating_msg_template` | `✍️ 收到请求，正在生成 [{preset}]...` | 开始生成时的提示 |
+| `base_url`、`api_keys` | 空 | 留空使用全局设置 |
+| `model` | 空 | 模型 ID，必填 |
 | `prompt_list` | 五个预设 | `触发词:提示词` |
-| `default_query_rounds` | 30 | 默认查询轮数，1–200 |
 | `max_msg_count` | 500 | 最多分析的发言条数，收集够即停止查询 |
 | `history_timeout` | 60 | 查询时间上限（秒），10–1800；到时用已取得的发言分析 |
-| `history_cache_minutes` | 30 | 聊天记录缓存分钟数，0 为不缓存 |
-| `request_timeout` | 300 | 单次模型请求超时（秒），30–3600 |
-| `retry_times` | 2 | 429、5xx 或连接中断时的重试次数，0–5 |
 | `parameter_defaults` | 空 | JSON，支持 `temperature`、`top_p`、`max_tokens` |
 
-计费按最终使用的模型 ID 匹配价格，适合用 Token 价格（`p * x + c * y`）或按次价格（`fixed(...)`）。
+接口返回 429、5xx 或连接中断时最多重试 2 次。计费按最终使用的模型 ID 匹配价格，适合用 Token 价格（`p * x + c * y`）或按次价格（`fixed(...)`）。
+
+### 其他板块
+
+每个板块都有接口格式、接口地址、Key、预设（生文件没有）和生成参数默认值，下表只列出各自特有的设置。
+
+| 板块 | 参数 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| 生图 | `model`、`image_resolution` | `nano-banana`、`1K` | 默认模型和分辨率 |
+| 生图 | `auto_route`、`routes` | 关 | 开启后可为文生图和图生图分别指定模型与接口 |
+| 生视频 | `auto_route`、`routes` | 开 | 按输入材料选择路线。每条路线可设置模型、10 秒以上使用的模型、接口格式、地址、Key 和生成参数默认值 |
+| 生视频 | `duration`、`resolution`、`aspect_ratio` | `5`、`480p`、`16:9` | 默认时长、分辨率和比例 |
+| 生音频 | `auto_route`、`routes` | 开 | 按音频类型选择路线，每条路线可单独设置音色 |
+| 生音频 | `voice` | 空 | 默认音色。留空时使用 OpenAI `alloy`、MiniMax `male-qn-qingse`、Gemini `Kore`、DashScope `Cherry` |
+| 生音频 | `response_format` | `wav` | 输出格式 |
+| 生文件 | `tool_mode`、`model` | `builtin`、`gemini-4-hydrogen` | 工具模式和默认模型 |
+| 生文件 | `max_file_size_mb` | 20 | 单个文件大小上限（MB） |
+| 生文件 | `max_tool_turns` | 12 | 单次任务最多调用本地工具的轮数，1–30（本地工具模式） |
+| 生文件 | `default_font_name`、`enable_docx_image_review` | `Microsoft YaHei`、关 | Word 默认字体；读取 Word 时提取内嵌图片供模型检查（本地工具模式） |
+| 生文件 | `allow_local_excel_script` | 关 | 允许运行隔离的 Excel Python 脚本，仅建议在可信环境开启（本地工具模式） |
+
+生视频和生音频关闭 `auto_route` 后，所有输入使用同一个 `model`。
 
 ### 计费、余额与卡密
 
@@ -282,7 +317,17 @@ len <= 32000
 {"duration": 10, "resolution": "768p"}
 ```
 
-音频示例：`{"speed": 1.2}`。可让 Bot 调用 `get_generation_capabilities` 函数工具查看各路线支持的参数、范围和默认值（不含地址与 Key）。
+常用字段：
+
+| 板块 | 示例 | 说明 |
+| --- | --- | --- |
+| 生图 | `{"quality": "high", "seed": 42}` | 画质、随机种子等 |
+| 生视频 | `{"size": "864x480", "seed": 42}` | 精确尺寸（仅 OpenAI Videos）、随机种子 |
+| 生视频（Seedance） | `{"generate_audio": true, "watermark": true}` | 同时生成声音、添加水印，默认都关闭 |
+| 生音频 | `{"speed": 1.2}` | 语速，默认 1 |
+| 生文件 | `{"enable_preview": true, "word_theme": "modern"}` | 附带首页预览图、文档主题 |
+
+可让 Bot 调用 `get_generation_capabilities` 函数工具查看各路线支持的参数、范围和默认值（不含地址与 Key）。
 
 ### 自定义视频接口
 
@@ -297,7 +342,7 @@ len <= 32000
 | `custom_id_path` / `custom_status_path` / `custom_url_path` / `custom_error_path` | `id` / `status` / `url` / `error.message` | 响应字段的点路径，支持数组下标如 `output.results.0.url` |
 | `custom_success_status` / `custom_failure_status` | `completed,succeeded,success` / `failed,failure,cancelled,canceled,expired` | 逗号分隔，忽略大小写 |
 
-模板占位符：`{model}`、`{prompt}`、`{duration}`、`{resolution}`、`{ratio}`、`{size}`、`{reference_mode}`、`{image}`、`{images}`、`{audios}`、`{videos}`、`{stream}`。整个值只有一个占位符时保留 JSON 类型（数字、数组等）：
+模板占位符：`{model}`、`{prompt}`、`{duration}`、`{resolution}`、`{ratio}`、`{size}`、`{seed}`、`{generate_audio}`、`{watermark}`、`{reference_mode}`、`{image}`、`{images}`、`{audios}`、`{videos}`、`{stream}`。整个值只有一个占位符时保留 JSON 类型（数字、数组等）：
 
 ```json
 {"model": "{model}", "prompt": "{prompt}", "seconds": "{duration}", "images": "{images}"}
@@ -338,7 +383,7 @@ len <= 32000
 | `generate_file` | 生文件；参数 `prompt`、`target_format`（`auto`/`word`/`excel`/`ppt`/`pdf`）、`tool_mode`（`builtin`/`local`）、`word_theme`、`enable_preview`，自动读取当前/引用消息里的文件与图片 |
 | `get_generation_capabilities` | 查询已配置路线、模型、支持参数与默认值，`media_type` 为 `image` / `video` / `audio` / `file` / `all`，只查询不生成 |
 
-工具成功时只发送成品，冷却时间由 `llm_cooldown_seconds` 控制。
+工具成功时只发送成品，冷却时间由 `llm_cooldown_seconds` 控制。不需要的工具可在 **AstrBot WebUI → 插件 → AIGen → 管理行为** 中停用。
 
 ## 交流与反馈
 

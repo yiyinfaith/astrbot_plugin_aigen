@@ -326,21 +326,14 @@ class FileLocalToolbox:
         self.config = dict(config or {})
         self.word_cfg = _sub_cfg(self.config, "word")
         self.excel_cfg = _sub_cfg(self.config, "excel")
-        self.ppt_cfg = _sub_cfg(self.config, "ppt")
-        self.pdf_cfg = _sub_cfg(self.config, "pdf")
 
-        self.word_enabled = bool(self.word_cfg.get("enable", True))
-        self.excel_enabled = bool(self.excel_cfg.get("enable", True))
-        self.ppt_enabled = bool(self.ppt_cfg.get("enable", True))
-        self.excel_script_enabled = self.excel_enabled and bool(
+        self.excel_script_enabled = bool(
             self.excel_cfg.get("allow_local_excel_script", False)
         )
         self.default_font = str(
             self.word_cfg.get("default_font_name", "Microsoft YaHei") or "Microsoft YaHei"
         )
-        self.enable_preview = bool(
-            self.config.get("enable_preview", self.pdf_cfg.get("enable_preview", False))
-        )
+        self.enable_preview = bool(self.config.get("enable_preview"))
 
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aigen-file")
         try:
@@ -429,14 +422,12 @@ class FileLocalToolbox:
 
     def build_system_prompt(self, target_format: str = "auto", word_theme: str = "") -> str:
         """Build a concise, accurate system prompt for the local-tool model."""
-        enabled = []
-        if self.word_enabled:
-            enabled.append("Word (.docx)")
-        if self.excel_enabled:
-            enabled.append("Excel (.xlsx)")
-        if self.ppt_enabled:
-            enabled.append("PPT (.pptx)")
-        enabled.append("PDF (.pdf) 与纯文本/CSV/Markdown/JSON")
+        enabled = [
+            "Word (.docx)",
+            "Excel (.xlsx)",
+            "PPT (.pptx)",
+            "PDF (.pdf) 与纯文本/CSV/Markdown/JSON",
+        ]
         lines = [
             "你是一个专业的本地办公文件处理与生成助手，必须通过提供的工具完成文件读取、生成与转换。",
             f"当前启用的输出格式：{'、'.join(enabled)}。",
@@ -508,148 +499,136 @@ class FileLocalToolbox:
             },
         ]
 
-        if self.word_enabled or self.ppt_enabled:
-            allowed_doc_formats = []
-            if self.word_enabled:
-                allowed_doc_formats.append("word")
-            if self.ppt_enabled:
-                allowed_doc_formats.append("ppt")
-            tools.extend(
-                [
-                    {
-                        "name": "create_document",
-                        "description": f"创建结构化文档会话（支持 {' / '.join(allowed_doc_formats)}），返回 document_id。",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "title": {"type": "string", "description": "文档标题"},
-                                "format": {
-                                    "type": "string",
-                                    "enum": allowed_doc_formats,
-                                    "description": "文档格式：word 或 ppt",
-                                },
-                                "theme_name": {
-                                    "type": "string",
-                                    "enum": sorted(SUPPORTED_THEMES),
-                                    "description": "可选主题名：business_report、project_review、executive_brief",
-                                },
+        tools.extend(
+            [
+                {
+                    "name": "create_document",
+                    "description": "创建结构化文档会话（支持 word / ppt），返回 document_id。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "description": "文档标题"},
+                            "format": {
+                                "type": "string",
+                                "enum": ["word", "ppt"],
+                                "description": "文档格式：word 或 ppt",
                             },
-                            "required": ["title", "format"],
-                        },
-                    },
-                    {
-                        "name": "add_blocks",
-                        "description": "向结构化 Word 文档追加块（heading, paragraph, list, table, summary_card, metric_cards, accent_box, hero_banner, page_break 等）。",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "document_id": {"type": "string"},
-                                "blocks": {
-                                    "type": "array",
-                                    "items": {"type": "object"},
-                                    "description": "文档块对象列表，每个块必须包含 type 字段",
-                                },
+                            "theme_name": {
+                                "type": "string",
+                                "enum": sorted(SUPPORTED_THEMES),
+                                "description": "可选主题名：business_report、project_review、executive_brief",
                             },
-                            "required": ["document_id", "blocks"],
                         },
+                        "required": ["title", "format"],
                     },
-                    {
-                        "name": "add_slides",
-                        "description": "向结构化 PPT 文档追加幻灯片（title_slide, content_slide, table_slide, image_slide）。",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "document_id": {"type": "string"},
-                                "slides": {
-                                    "type": "array",
-                                    "items": {"type": "object"},
-                                    "description": "幻灯片块对象列表",
-                                },
+                },
+                {
+                    "name": "add_blocks",
+                    "description": "向结构化 Word 文档追加块（heading, paragraph, list, table, summary_card, metric_cards, accent_box, hero_banner, page_break 等）。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "document_id": {"type": "string"},
+                            "blocks": {
+                                "type": "array",
+                                "items": {"type": "object"},
+                                "description": "文档块对象列表，每个块必须包含 type 字段",
                             },
-                            "required": ["document_id", "slides"],
                         },
+                        "required": ["document_id", "blocks"],
                     },
-                    {
-                        "name": "finalize_document",
-                        "description": "定稿结构化 Word/PPT 文档，准备导出。",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"document_id": {"type": "string"}},
-                            "required": ["document_id"],
-                        },
-                    },
-                    {
-                        "name": "export_document",
-                        "description": "将已定稿的结构化 Word/PPT 文档渲染导出为 .docx 或 .pptx 文件。",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "document_id": {"type": "string"},
-                                "output_filename": {
-                                    "type": "string",
-                                    "description": "可选输出文件名（如 report.docx / deck.pptx）",
-                                },
+                },
+                {
+                    "name": "add_slides",
+                    "description": "向结构化 PPT 文档追加幻灯片（title_slide, content_slide, table_slide, image_slide）。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "document_id": {"type": "string"},
+                            "slides": {
+                                "type": "array",
+                                "items": {"type": "object"},
+                                "description": "幻灯片块对象列表",
                             },
-                            "required": ["document_id"],
                         },
+                        "required": ["document_id", "slides"],
                     },
-                ]
-            )
-
-        if self.excel_enabled:
-            tools.extend(
-                [
-                    {
-                        "name": "create_workbook",
-                        "description": "创建结构化 Excel 工作簿会话，返回 workbook_id。",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "title": {"type": "string", "description": "工作簿标题"},
-                                "sheets": {
+                },
+                {
+                    "name": "finalize_document",
+                    "description": "定稿结构化 Word/PPT 文档，准备导出。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"document_id": {"type": "string"}},
+                        "required": ["document_id"],
+                    },
+                },
+                {
+                    "name": "export_document",
+                    "description": "将已定稿的结构化 Word/PPT 文档渲染导出为 .docx 或 .pptx 文件。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "document_id": {"type": "string"},
+                            "output_filename": {
+                                "type": "string",
+                                "description": "可选输出文件名（如 report.docx / deck.pptx）",
+                            },
+                        },
+                        "required": ["document_id"],
+                    },
+                },
+                {
+                    "name": "create_workbook",
+                    "description": "创建结构化 Excel 工作簿会话，返回 workbook_id。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "description": "工作簿标题"},
+                            "sheets": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "初始工作表名称列表，如 ['汇总', '明细']",
+                            },
+                        },
+                        "required": ["title"],
+                    },
+                },
+                {
+                    "name": "write_rows",
+                    "description": "向结构化 Excel 工作簿指定工作表写入纯数据行（文本、数字或布尔值；不支持 = 公式，复杂公式请用 execute_excel_script）。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "workbook_id": {"type": "string"},
+                            "sheet_name": {"type": "string", "description": "目标工作表名"},
+                            "rows": {
+                                "type": "array",
+                                "items": {
                                     "type": "array",
                                     "items": {"type": "string"},
-                                    "description": "初始工作表名称列表，如 ['汇总', '明细']",
                                 },
+                                "description": "二维行数据数组",
                             },
-                            "required": ["title"],
+                            "start_row": {"type": "integer", "description": "起始行号（1-based，可选）"},
                         },
+                        "required": ["workbook_id", "sheet_name", "rows"],
                     },
-                    {
-                        "name": "write_rows",
-                        "description": "向结构化 Excel 工作簿指定工作表写入纯数据行（文本、数字或布尔值；不支持 = 公式，复杂公式请用 execute_excel_script）。",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "workbook_id": {"type": "string"},
-                                "sheet_name": {"type": "string", "description": "目标工作表名"},
-                                "rows": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "array",
-                                        "items": {"type": "string"},
-                                    },
-                                    "description": "二维行数据数组",
-                                },
-                                "start_row": {"type": "integer", "description": "起始行号（1-based，可选）"},
-                            },
-                            "required": ["workbook_id", "sheet_name", "rows"],
+                },
+                {
+                    "name": "export_workbook",
+                    "description": "将结构化 Excel 工作簿导出为 .xlsx 文件。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "workbook_id": {"type": "string"},
+                            "output_filename": {"type": "string", "description": "输出文件名（如 sales.xlsx）"},
                         },
+                        "required": ["workbook_id"],
                     },
-                    {
-                        "name": "export_workbook",
-                        "description": "将结构化 Excel 工作簿导出为 .xlsx 文件。",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "workbook_id": {"type": "string"},
-                                "output_filename": {"type": "string", "description": "输出文件名（如 sales.xlsx）"},
-                            },
-                            "required": ["workbook_id"],
-                        },
-                    },
-                ]
-            )
+                },
+            ]
+        )
 
         if self.excel_script_enabled:
             tools.append(
@@ -673,14 +652,6 @@ class FileLocalToolbox:
                 }
             )
 
-        # PDF tools are always enabled (format targets follow admin switches).
-        pdf_targets = ["png"]
-        if self.word_enabled:
-            pdf_targets.insert(0, "word")
-        if self.excel_enabled:
-            pdf_targets.insert(len(pdf_targets) - 1, "excel")
-        if self.ppt_enabled:
-            pdf_targets.insert(len(pdf_targets) - 1, "ppt")
         tools.extend(
             [
                 {
@@ -696,15 +667,15 @@ class FileLocalToolbox:
                 },
                 {
                     "name": "convert_from_pdf",
-                    "description": f"将本次任务中的 PDF 文件转换为 {'/'.join(pdf_targets)}。",
+                    "description": "将本次任务中的 PDF 文件转换为 word/excel/ppt/png。",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "filename": {"type": "string", "description": "源 PDF 文件名"},
                             "target_format": {
                                 "type": "string",
-                                "enum": pdf_targets,
-                                "description": f"目标格式：{'、'.join(pdf_targets)}",
+                                "enum": ["word", "excel", "ppt", "png"],
+                                "description": "目标格式：word、excel、ppt、png",
                             },
                         },
                         "required": ["filename", "target_format"],
@@ -886,8 +857,6 @@ class FileLocalToolbox:
         content = args.get("content", "")
 
         if file_type in {"word", "docx"}:
-            if not self.word_enabled:
-                return {"ok": False, "error": "Word 功能已在配置中关闭。"}
             if not filename.lower().endswith(".docx"):
                 filename = f"{filename or 'document'}.docx"
             out_path = _safe_child(self.outputs_dir, filename)
@@ -917,8 +886,6 @@ class FileLocalToolbox:
             return {"ok": True, "filename": out_path.name, "size": out_path.stat().st_size}
 
         if file_type in {"excel", "xlsx"}:
-            if not self.excel_enabled:
-                return {"ok": False, "error": "Excel 功能已在配置中关闭。"}
             if not filename.lower().endswith(".xlsx"):
                 filename = f"{filename or 'workbook'}.xlsx"
             out_path = _safe_child(self.outputs_dir, filename)
@@ -945,8 +912,6 @@ class FileLocalToolbox:
             return {"ok": True, "filename": out_path.name, "size": out_path.stat().st_size}
 
         if file_type in {"ppt", "pptx"}:
-            if not self.ppt_enabled:
-                return {"ok": False, "error": "PPT 功能已在配置中关闭。"}
             if not filename.lower().endswith(".pptx"):
                 filename = f"{filename or 'presentation'}.pptx"
             out_path = _safe_child(self.outputs_dir, filename)
@@ -994,10 +959,6 @@ class FileLocalToolbox:
 
     async def _tool_create_document(self, args: dict[str, Any]) -> dict[str, Any]:
         fmt = str(args.get("format") or "word").strip().lower()
-        if fmt == "word" and not self.word_enabled:
-            return {"ok": False, "error": "Word 功能已在配置中关闭。"}
-        if fmt == "ppt" and not self.ppt_enabled:
-            return {"ok": False, "error": "PPT 功能已在配置中关闭。"}
         raw_theme = str(
             args.get("theme_name")
             or args.get("theme")
@@ -1086,8 +1047,6 @@ class FileLocalToolbox:
         }
 
     async def _tool_create_workbook(self, args: dict[str, Any]) -> dict[str, Any]:
-        if not self.excel_enabled:
-            return {"ok": False, "error": "Excel 功能已在配置中关闭。"}
         title = str(args.get("title") or "未命名工作簿")
         payload: dict[str, Any] = {"title": title}
         if args.get("filename"):
@@ -1107,8 +1066,6 @@ class FileLocalToolbox:
         }
 
     async def _tool_write_rows(self, args: dict[str, Any]) -> dict[str, Any]:
-        if not self.excel_enabled:
-            return {"ok": False, "error": "Excel 功能已在配置中关闭。"}
         sheet = str(args.get("sheet") or args.get("sheet_name") or "Sheet1").strip() or "Sheet1"
         payload: dict[str, Any] = {
             "workbook_id": str(args.get("workbook_id") or "").strip(),
@@ -1122,8 +1079,6 @@ class FileLocalToolbox:
         return {"ok": True, "workbook_id": wb.workbook_id, "sheet_name": req.sheet}
 
     async def _tool_export_workbook(self, args: dict[str, Any]) -> dict[str, Any]:
-        if not self.excel_enabled:
-            return {"ok": False, "error": "Excel 功能已在配置中关闭。"}
         wb_id = str(args.get("workbook_id") or "").strip()
         out_name = str(args.get("output_filename") or args.get("output_name") or "").strip()
         if out_name and not out_name.lower().endswith(".xlsx"):
@@ -1212,12 +1167,6 @@ class FileLocalToolbox:
     async def _tool_convert_from_pdf(self, args: dict[str, Any]) -> dict[str, Any]:
         src = self._find_task_file(str(args.get("filename") or ""))
         target = str(args.get("target_format") or "word").strip().lower()
-        if target == "word" and not self.word_enabled:
-            return {"ok": False, "error": "Word 功能已在配置中关闭。"}
-        if target == "excel" and not self.excel_enabled:
-            return {"ok": False, "error": "Excel 功能已在配置中关闭。"}
-        if target == "ppt" and not self.ppt_enabled:
-            return {"ok": False, "error": "PPT 功能已在配置中关闭。"}
         out_path = await self._convert_pdf_single(src, target)
         if not out_path or not out_path.is_file():
             return {"ok": False, "error": f"PDF 转 {target} 失败，请确认依赖库已安装。"}

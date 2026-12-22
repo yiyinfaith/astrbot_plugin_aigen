@@ -56,15 +56,8 @@ class AvaFileLinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fallback), 1)
         self.assertIn("请查看 年度总结.pptx 和 [备份.docx](https://", text)
 
-    def test_request_timeout_default_and_bounds(self):
-        self.assertEqual(file_api.file_request_timeout({}), 600)
-        # The global single-request timeout no longer cuts a sandbox turn short.
-        self.assertEqual(file_api.file_request_timeout({"timeout": 120}), 600)
-        self.assertEqual(file_api.file_request_timeout({"request_timeout": 5}), 30)
-        self.assertEqual(file_api.file_request_timeout({"request_timeout": 99999}), 3600)
-        self.assertEqual(file_api.file_request_timeout({"request_timeout": "x"}), 600)
-        schema = json.loads((ROOT / "_conf_schema.json").read_text("utf-8"))
-        self.assertEqual(schema["file_settings"]["items"]["request_timeout"]["default"], 600)
+    def test_a_sandbox_turn_outlasts_the_global_single_request_timeout(self):
+        self.assertEqual(file_api.FileApiManager.request_timeout, 600)
 
 
 class FileStreamKeepaliveTest(unittest.IsolatedAsyncioTestCase):
@@ -142,7 +135,7 @@ class FailedDeliveryKeepsTheLinkTest(unittest.IsolatedAsyncioTestCase):
                     raise RuntimeError("upload rejected")
                 self.sent.append(result)
 
-        plugin = types.SimpleNamespace(file_conf={"file_delivery_retries": 1})
+        plugin = types.SimpleNamespace(file_conf={})
         with tempfile.TemporaryDirectory() as tmp:
             done, lost = Path(tmp) / "年度总结.pptx", Path(tmp) / "本地.docx"
             done.write_bytes(b"PK"), lost.write_bytes(b"PK")

@@ -158,17 +158,9 @@ def detect_direct_local_conversion(
 
     if target in PDF_CONVERTIBLE_TARGETS and all(s == ".pdf" for s in suffixes):
         if is_simple_conversion_prompt(options.prompt, target):
-            sub_cfg = _sub_config(effective, target)
-            if not sub_cfg.get("enable", True):
-                return None
             return ("pdf_to_office", target)
 
     return None
-
-
-def _sub_config(config: dict, key: str) -> dict:
-    section = config.get(key)
-    return dict(section) if isinstance(section, dict) else {}
 
 
 def select_file_route(
@@ -185,9 +177,6 @@ def select_file_route(
         validate_options,
     )
     from .model_capabilities import allows, has_range, merge_model_ranges
-
-    if not config.get("enabled", True):
-        raise VideoError("生文件功能已在配置中关闭。")
 
     effective = {
         **{key: value for key, value in config.items() if value is not None},
@@ -223,18 +212,6 @@ def select_file_route(
 
     target_format = normalize_target_format(effective.get("target_format", "auto"))
     effective["target_format"] = target_format
-
-    # Apply format sub-switches in local tool mode.
-    if tool_mode == "local":
-        word_cfg = _sub_config(effective, "word")
-        excel_cfg = _sub_config(effective, "excel")
-        ppt_cfg = _sub_config(effective, "ppt")
-        if target_format == "word" and not word_cfg.get("enable", True):
-            raise VideoError("本地工具模式的 Word 功能已在配置中关闭。")
-        if target_format == "excel" and not excel_cfg.get("enable", True):
-            raise VideoError("本地工具模式的 Excel 功能已在配置中关闭。")
-        if target_format == "ppt" and not ppt_cfg.get("enable", True):
-            raise VideoError("本地工具模式的 PPT 功能已在配置中关闭。")
 
     direct = detect_direct_local_conversion(options, files, images, effective)
     effective["_direct_local_conversion"] = direct

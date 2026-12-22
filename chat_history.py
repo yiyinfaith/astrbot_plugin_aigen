@@ -14,6 +14,8 @@ from .video_router import VideoError
 
 PAGE_SIZE = 200
 MAX_ROUNDS = 200
+DEFAULT_ROUNDS = 30
+CACHE_SECONDS = 30 * 60
 CALL_TIMEOUT = 60
 MAX_TEXT_LENGTH = 500
 
@@ -173,22 +175,21 @@ class ChatHistory:
         self._groups: dict[tuple[str, str], _GroupScan] = {}
 
     def _scan(self, key: tuple[str, str]) -> _GroupScan:
-        ttl = clamp(self.config.get("history_cache_minutes", 30), 30, 0, 1440) * 60
         now = monotonic()
-        for old in [k for k, scan in self._groups.items() if now - scan.created >= ttl]:
+        for old in [
+            k
+            for k, scan in self._groups.items()
+            if now - scan.created >= CACHE_SECONDS
+        ]:
             del self._groups[old]
-        scan = self._groups.get(key) or _GroupScan(now)
-        if ttl:
-            self._groups[key] = scan
-        return scan
+        return self._groups.setdefault(key, _GroupScan(now))
 
-    def rounds(self, requested: str = "") -> int:
-        """Use a valid per-message round count, otherwise the configured one."""
+    @staticmethod
+    def rounds(requested: str = "") -> int:
+        """Use a valid per-message round count, otherwise the default one."""
         if requested.isdecimal() and 1 <= int(requested) <= MAX_ROUNDS:
             return int(requested)
-        return clamp(
-            self.config.get("default_query_rounds", 30), 30, 1, MAX_ROUNDS
-        )
+        return DEFAULT_ROUNDS
 
     async def collect(self, event, user_id: str, rounds: int) -> HistoryResult:
         """Return the member's latest messages within ``rounds`` history pages.

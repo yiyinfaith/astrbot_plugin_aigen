@@ -32,17 +32,14 @@ class FileSchemaAndRouterTest(unittest.TestCase):
         defaults = config_mgr.load_schema_defaults()
         self.assertIn("file_settings", defaults)
         fs = defaults["file_settings"]
-        self.assertTrue(fs["enabled"])
         self.assertEqual(fs["tool_mode"], "builtin")
         self.assertEqual(fs["interface_mode"], "openai_chat")
         self.assertEqual(fs["model"], "gemini-4-hydrogen")
-        self.assertTrue(fs["word"]["enable"])
-        self.assertTrue(fs["excel"]["enable"])
+        # Every format is always available, so there are no per-format switches.
         self.assertFalse(fs["excel"]["allow_local_excel_script"])
-        self.assertTrue(fs["ppt"]["enable"])
-        # PDF has no individual enable switch (always enabled by default).
-        self.assertNotIn("enable", fs["pdf"])
-        self.assertFalse(fs["pdf"]["enable_preview"])
+        self.assertNotIn("enable", {*fs["word"], *fs["excel"]})
+        self.assertFalse({"ppt", "pdf", "enabled"} & fs.keys())
+        self.assertFalse(config_mgr.media_config(defaults, "file")["enable_preview"])
 
     def test_route_validation_and_direct_local_conversion_detection(self):
         conf = config_mgr.media_config(config_mgr.load_schema_defaults(), "file")
@@ -58,16 +55,6 @@ class FileSchemaAndRouterTest(unittest.TestCase):
         )
         self.assertEqual(tool_mode, "local")
         self.assertEqual(effective["_direct_local_conversion"], ("office_to_pdf", "pdf"))
-
-        # Disabled Word toggle in local mode blocks explicit word target
-        conf_no_word = {**conf, "word": {"enable": False}}
-        with self.assertRaises(behavior.router.VideoError):
-            file_router.select_file_route(
-                conf_no_word,
-                file_router.parse_file_materials(["写总结"], target_format="word"),
-                [],
-                [],
-            )
 
     def test_webui_input_files_capability_range(self):
         normalized = model_caps.normalize_supported_ranges({"input_files": "0-5"})

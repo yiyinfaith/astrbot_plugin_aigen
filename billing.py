@@ -18,6 +18,7 @@ from astrbot.api import logger
 
 from .billing_expression import TOKENS, PricingExpression
 from .billing_expression import BillingExpressionError as BillingError
+from .config_manager import audio_voice
 
 SCALE = Decimal(1_000_000)
 LIMIT = 10**15
@@ -758,17 +759,7 @@ class BillingService:
         }
         values["files"] = 0
         if media == "audio":
-            voice_field = {
-                "minimax_speech": "minimax_voice",
-                "gemini_official": "gemini_voice",
-                "dashscope": "dashscope_voice",
-            }.get(config.get("interface_mode"), "voice")
-            values["voice"] = config.get(
-                voice_field,
-                {"openai_speech": "alloy", "minimax_speech": "male-qn-qingse"}.get(
-                    config.get("interface_mode"), ""
-                ),
-            )
+            values["voice"] = audio_voice(config)
         values.update(
             duration=config.get("duration", 0) or 0,
             speed=config.get("speed", 1),

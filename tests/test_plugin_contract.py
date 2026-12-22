@@ -93,11 +93,7 @@ class PluginContractTest(unittest.TestCase):
             schema["video_settings"]["items"],
         )
         self.assertFalse(
-            any(
-                key.startswith("custom_")
-                for key in schema["audio_settings"]["items"]
-                if key != "custom_prompt_need_prefix"
-            )
+            any(key.startswith("custom_") for key in schema["audio_settings"]["items"])
         )
         visible = [name for name, node in schema.items() if not node.get("invisible")]
         self.assertEqual(
@@ -116,7 +112,6 @@ class PluginContractTest(unittest.TestCase):
     def test_single_tool_and_unified_generation_path_are_present(self):
         main = (ROOT / "main.py").read_text(encoding="utf-8")
         api = (ROOT / "api_manager.py").read_text(encoding="utf-8")
-        schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
         self.assertEqual(main.count("@filter.llm_tool"), 5)
         self.assertIn('@filter.llm_tool(name="generate_image")', main)
         self.assertIn("async def generate_image(", main)
@@ -138,8 +133,6 @@ class PluginContractTest(unittest.TestCase):
         ):
             self.assertIn(field, main)
         self.assertNotIn("generate_image_tool", main)
-        self.assertTrue(schema["image_settings"]["items"]["enable_llm_tool"]["default"])
-        self.assertTrue(schema["video_settings"]["items"]["enable_llm_tool"]["default"])
         tool_start = main.index('@filter.llm_tool(name="generate_image")')
         tool_source = main[tool_start:]
         self.assertIn("show_progress=False", tool_source)
@@ -149,13 +142,13 @@ class PluginContractTest(unittest.TestCase):
 
     def test_new_trigger_switches_replace_legacy_prefix_setting(self):
         schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
-        image_schema = schema["image_settings"]["items"]
+        shared = schema["global_settings"]["items"]
         main = (ROOT / "main.py").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertNotIn("prefix", schema)
-        self.assertEqual(image_schema["extra_prefix"]["default"], ["生图"])
-        self.assertTrue(image_schema["custom_prompt_need_prefix"]["default"])
-        self.assertFalse(image_schema["preset_need_prefix"]["default"])
+        self.assertTrue(shared["custom_prompt_need_prefix"]["default"])
+        self.assertFalse(shared["preset_need_prefix"]["default"])
+        self.assertNotIn("extra_prefix", json.dumps(schema))
         self.assertNotIn("memelite", json.dumps(schema, ensure_ascii=False).lower())
         self.assertNotIn("memelite", main.lower())
         self.assertNotIn("memelite", readme.lower())

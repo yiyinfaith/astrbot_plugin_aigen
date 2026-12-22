@@ -40,7 +40,7 @@ class FullAuditFixRegressionTest(unittest.IsolatedAsyncioTestCase):
             PILImage.new("RGB", (40, 40), (10, 120, 220)).save(img_buf, format="PNG")
             tb = file_local.FileLocalToolbox(
                 Path(tmp),
-                {"word": {"enable": True}, "excel": {"enable": True}, "ppt": {"enable": True}},
+                {},
                 [],
                 [img_buf.getvalue()],
             )
@@ -184,7 +184,7 @@ class FullAuditFixRegressionTest(unittest.IsolatedAsyncioTestCase):
             os.environ["AIGEN_AUDIT_SECRET_TEST"] = "TOP_SECRET_VALUE"
             tb = file_local.FileLocalToolbox(
                 Path(tmp),
-                {"excel": {"enable": True, "allow_local_excel_script": True}},
+                {"excel": {"allow_local_excel_script": True}},
                 [],
                 [],
             )
@@ -359,10 +359,9 @@ class FullAuditFixRegressionTest(unittest.IsolatedAsyncioTestCase):
 
         _, eff = audio_router.select_audio_route(
             {
-                "enabled": True,
                 "auto_route": True,
                 "interface_mode": "minimax_speech",
-                "minimax_voice": "male-qn-qingse",
+                "voice": "alloy",
                 "routes": [
                     {
                         "__template_key": "text_to_speech",
@@ -374,8 +373,7 @@ class FullAuditFixRegressionTest(unittest.IsolatedAsyncioTestCase):
             audio_router.parse_audio_materials(["你好"], "朗读"),
             [],
         )
-        self.assertEqual(eff["minimax_voice"], "male-qn-qingse")
-        self.assertNotEqual(eff.get("voice"), "inherit")
+        self.assertEqual(eff["voice"], "male-qn-qingse")
 
         img_eff = image_router.select_image_route(
             {

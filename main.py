@@ -50,7 +50,13 @@ from .chat_history import (
     plain_text,
     supports_history,
 )
-from .config_manager import media_attempts, media_config
+from .config_manager import (
+    CACHE_HOURS,
+    LEGACY_TOOL_SWITCHES,
+    MEDIA_ATTEMPTS,
+    media_config,
+    migrate_legacy_settings,
+)
 from .data_manager import DataManager
 from .file_api_manager import FileApiManager, FileResult
 from .file_inputs import CollectedFile, collect_file_materials
@@ -109,11 +115,15 @@ class ImageGeneratorPlugin(Star):
         "生成文件": "auto",
         "文件": "auto",
     }
+    _AUDIO_COMMANDS: ClassVar[set[str]] = {"生音频", "音频"}
+    # Everyday words: these aliases always need the AstrBot prefix.
+    _COMMON_WORDS: ClassVar[set[str]] = {"视频", "音频", "文件"}
 
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         data_dir = Path(StarTools.get_data_dir())
         self.root_conf = config
+        self._config_migrated, self._disabled_tools = migrate_legacy_settings(config)
         self.billing = BillingService(
             data_dir / "billing.sqlite3", config.get("global_settings", {})
         )
@@ -183,7 +193,35 @@ class ImageGeneratorPlugin(Star):
         )
         if not self.api_mgr._normalize_keys(self.conf.get("api_keys")):
             logger.warning("No API key is configured for the image generator")
+        await self._finish_legacy_migration()
         self._cleanup_task = asyncio.create_task(self._cleanup_video_cache())
+
+    async def _finish_legacy_migration(self) -> None:
+        """Turn old per-section tool switches into AstrBot's own tool switches.
+
+        A switch that could not be applied stays stored and is tried again the
+        next time the plugin loads.
+        """
+        for kind in self._disabled_tools:
+            tool = LEGACY_TOOL_SWITCHES[kind]
+            try:
+                deactivate = getattr(self.context, "deactivate_llm_tool_async", None)
+                done = (
+                    await deactivate(tool)
+                    if deactivate
+                    else self.context.deactivate_llm_tool(tool)
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not deactivate the tool %s: %s", tool, exc)
+                continue
+            if done:
+                self.root_conf[f"{kind}_settings"]["enable_llm_tool"] = True
+                self._config_migrated = True
+                logger.info("The tool %s stays off; it is now managed by AstrBot", tool)
+        save = getattr(self.root_conf, "save_config", None)
+        if self._config_migrated and save:
+            save()
+            self._config_migrated = False
 
     async def terminate(self):
         """Close the reusable HTTP session during hot reload."""
@@ -250,12 +288,8 @@ class ImageGeneratorPlugin(Star):
 
         while True:
             await asyncio.sleep(3600)
+            cutoff = datetime.now(timezone.utc).timestamp() - CACHE_HOURS * 3600
             try:
-                cutoff = (
-                    datetime.now(timezone.utc).timestamp()
-                    - self._safe_int(self.video_conf.get("cache_hours", 24), 24, 1)
-                    * 3600
-                )
 
                 def cleanup(cutoff=cutoff):
                     self._cleanup_cache_files(self.video_mgr.data_dir, cutoff)
@@ -268,13 +302,8 @@ class ImageGeneratorPlugin(Star):
             audio_mgr = getattr(self, "audio_mgr", None)
             if audio_mgr is not None:
                 try:
-                    audio_cutoff = (
-                        datetime.now(timezone.utc).timestamp()
-                        - self._safe_int(self.audio_conf.get("cache_hours", 24), 24, 1)
-                        * 3600
-                    )
 
-                    def cleanup_audio(cutoff=audio_cutoff, manager=audio_mgr):
+                    def cleanup_audio(cutoff=cutoff, manager=audio_mgr):
                         for path in manager.data_dir.glob("*"):
                             if path.is_file() and path.stat().st_mtime < cutoff:
                                 path.unlink(missing_ok=True)
@@ -287,15 +316,8 @@ class ImageGeneratorPlugin(Star):
             file_mgr = getattr(self, "file_mgr", None)
             if file_mgr is not None:
                 try:
-                    file_cutoff = (
-                        datetime.now(timezone.utc).timestamp()
-                        - self._safe_int(
-                            getattr(self, "file_conf", {}).get("cache_hours", 24), 24, 1
-                        )
-                        * 3600
-                    )
 
-                    def cleanup_files(cutoff=file_cutoff, manager=file_mgr):
+                    def cleanup_files(cutoff=cutoff, manager=file_mgr):
                         if not manager.data_dir.exists():
                             return
                         for entry in manager.data_dir.iterdir():
@@ -421,21 +443,9 @@ class ImageGeneratorPlugin(Star):
         )
         default_model = "nano-banana" if kind == "image" else ""
         model = str(conf.get("model", default_model) or default_model)
-        default_prefix = {"image": "生图", "video": "生视频", "audio": "生音频"}[kind]
-        prefixes = conf.get("extra_prefix", [default_prefix])
-        if isinstance(prefixes, str):
-            prefixes = [prefixes]
-        for prefix in sorted(
-            {
-                str(item).strip().lstrip("/")
-                for item in (prefixes or [])
-                if str(item).strip()
-            },
-            key=len,
-            reverse=True,
-        ):
-            if prefix and (clean == prefix or clean.startswith(prefix + " ")):
-                return clean[len(prefix) :].strip(), "自定义", model
+        prefix = {"image": "生图", "video": "生视频", "audio": "生音频"}[kind]
+        if clean == prefix or clean.startswith(prefix + " "):
+            return clean[len(prefix) :].strip(), "自定义", model
 
         matched = match_keyword_in_text(
             clean,
@@ -584,20 +594,7 @@ class ImageGeneratorPlugin(Star):
                     manager.get_key = self.api_mgr.get_key
                 self._image_route_managers[cache_key] = manager
 
-        display_name = "" if preset_name in {"", "自定义"} else preset_name
-        template = str(
-            self.conf.get(
-                "generating_msg_template", "🎨 收到请求，正在生成 [{preset}]..."
-            )
-        )
-        if not display_name:
-            feedback = (
-                template.replace(" [{preset}]", "")
-                .replace("[{preset}]", "")
-                .replace("{preset}", "")
-            )
-        else:
-            feedback = template.replace("{preset}", display_name)
+        feedback = self._progress_text("🎨", preset_name)
 
         source_url = ""
         source_expiry = ""
@@ -812,7 +809,7 @@ class ImageGeneratorPlugin(Star):
         chain: list[Any] = [Image.fromBytes(result)]
         if include_result_text:
             chain.append(Plain(success_text or f"\n✅ 生成成功{suffix}"))
-        attempts = media_attempts(self.conf, "image")
+        attempts = MEDIA_ATTEMPTS
         for attempt in range(attempts):
             try:
                 await event.send(event.chain_result(chain))
@@ -918,37 +915,23 @@ class ImageGeneratorPlugin(Star):
             return
         has_prefix = self._has_astrbot_prefix(event, raw_text)
         collection = self._video_collections.get(key)
+        # Material messages may start with any word, so during a collection
+        # only prefixed commands count.
+        first_word = (text.split(maxsplit=1) or [""])[0]
+        bare_command = (
+            not self.conf.get("custom_prompt_need_prefix", True)
+            and first_word not in self._COMMON_WORDS
+        )
+        starts_task = has_prefix or (bare_command and not collection)
         audio_argument = self._resolve_audio_command(raw_text)
-        audio_enabled = getattr(self, "audio_conf", {}).get("enabled", True)
-        if audio_argument is not None and (
-            has_prefix
-            or (
-                not collection
-                and audio_enabled
-                and not getattr(self, "audio_conf", {}).get(
-                    "custom_prompt_need_prefix", True
-                )
-            )
-        ):
+        if audio_argument is not None and starts_task:
             event.stop_event()
             result = await self._start_audio_request(event, audio_argument)
             if result:
                 yield event.chain_result(result)
             return
         file_cmd = self._resolve_file_command(raw_text)
-        file_enabled = getattr(self, "file_conf", {}).get("enabled", True)
-        # Never hijack the common word 文件 without a prefix.
-        bare_file_allowed = (
-            file_cmd is not None
-            and not collection
-            and file_enabled
-            and not getattr(self, "file_conf", {}).get(
-                "custom_prompt_need_prefix", True
-            )
-            and file_cmd[0] == "auto"
-            and not (text == "文件" or text.startswith("文件 "))
-        )
-        if file_cmd is not None and (has_prefix or bare_file_allowed):
+        if file_cmd is not None and starts_task:
             event.stop_event()
             file_target, file_prompt = file_cmd
             result = await self._collect_video_request(
@@ -994,10 +977,7 @@ class ImageGeneratorPlugin(Star):
                 and has_prefix
             )
             if restart is not None and restart[1] == "自定义":
-                is_start = is_start or (
-                    has_prefix
-                    or not self.video_conf.get("custom_prompt_need_prefix", True)
-                )
+                is_start = is_start or has_prefix or bare_command
             restart_prompt = None
             restart_preset = "自定义"
             if is_start and not control:
@@ -1033,44 +1013,31 @@ class ImageGeneratorPlugin(Star):
             None,
         )
         if command_kind:
-            if self._has_astrbot_prefix(event, raw_text):
+            if has_prefix or not bare_command:
                 return
             kind = command_kind
-            conf = self.video_conf if kind == "video" else self.conf
-            if conf.get("custom_prompt_need_prefix", True):
-                return
             resolved = (
                 self._resolve_video_prompt(text)
                 if kind == "video"
                 else self._resolve_draw_prompt(text)
             )
         else:
-            raw_candidates = [
-                (k, self._resolve_preset_prompt(text, k))
-                for k in ("image", "video", "audio")
-            ]
-            # Filter out candidates whose prefix policy rejects this message before
-            # picking the longest match, so an ineligible preset cannot shadow a valid one.
+            preset_needs_prefix = self.conf.get("preset_need_prefix", False)
+            # Drop what the prefix rules reject before picking the longest match, so
+            # an ineligible preset cannot shadow a valid one. An audio preset matches
+            # inside longer text and starts a recording, so it always needs a prefix.
             candidates = []
-            for k, r in raw_candidates:
+            for k in ("image", "video", "audio"):
+                r = self._resolve_preset_prompt(text, k)
                 if r is None:
                     continue
-                _, p_name, _ = r
-                c_conf = (
-                    self.audio_conf
-                    if k == "audio"
-                    else self.video_conf
-                    if k == "video"
-                    else self.conf
+                allowed = (
+                    bare_command
+                    if r[1] == "自定义"
+                    else k != "audio" and not preset_needs_prefix
                 )
-                np_key = (
-                    "custom_prompt_need_prefix"
-                    if p_name == "自定义"
-                    else "preset_need_prefix"
-                )
-                if c_conf.get(np_key, p_name == "自定义") and not has_prefix:
-                    continue
-                candidates.append((k, r))
+                if has_prefix or allowed:
+                    candidates.append((k, r))
             if not candidates:
                 return
             kind, resolved = max(
@@ -1079,23 +1046,6 @@ class ImageGeneratorPlugin(Star):
         if resolved is None or (not resolved[0] and kind != "video"):
             return
         prompt, preset_name, model = resolved
-        need_prefix_key = (
-            "custom_prompt_need_prefix"
-            if preset_name == "自定义"
-            else "preset_need_prefix"
-        )
-        default_need_prefix = preset_name == "自定义"
-        conf = (
-            self.audio_conf
-            if kind == "audio"
-            else self.video_conf
-            if kind == "video"
-            else self.conf
-        )
-        if conf.get(
-            need_prefix_key, default_need_prefix
-        ) and not self._has_astrbot_prefix(event, raw_text):
-            return
         event.stop_event()
         if kind == "audio":
             result = await self._collect_video_request(
@@ -1131,6 +1081,12 @@ class ImageGeneratorPlugin(Star):
         if result:
             yield event.chain_result(result)
 
+    @staticmethod
+    def _progress_text(icon: str, preset: str) -> str:
+        """Tell the user that generation started, naming the preset if any."""
+        name = "" if preset in {"", "自定义"} else f" [{preset}]"
+        return f"{icon} 收到请求，正在生成{name}..."
+
     def _resolve_text_command(
         self, event: AstrMessageEvent, raw: str, has_prefix: bool
     ) -> dict[str, str] | None:
@@ -1150,15 +1106,12 @@ class ImageGeneratorPlugin(Star):
         """
         conf = getattr(self, "text_conf", {})
         presets = getattr(self.data_mgr, "text_prompt_map", {})
-        prefixes = conf.get("extra_prefix", [])
-        if isinstance(prefixes, str):
-            prefixes = [prefixes]
-        custom = {"生文字", *(str(p).strip().lstrip("/") for p in prefixes or [])}
+        custom = "生文字"
         text = self._remove_mention_prefix(self._clean_message(raw))
         name = next(
             (
                 key
-                for key in sorted(custom | set(presets), key=len, reverse=True)
+                for key in sorted({custom, *presets}, key=len, reverse=True)
                 if key
                 and text.startswith(key)
                 and (len(text) == len(key) or text[len(key)].isspace())
@@ -1167,9 +1120,7 @@ class ImageGeneratorPlugin(Star):
         )
         if name is None:
             return None
-        is_custom = name in custom
-        if not conf.get("enabled", True) and not (is_custom and has_prefix):
-            return None
+        is_custom = name == custom
         if not has_prefix and conf.get(
             "custom_prompt_need_prefix" if is_custom else "preset_need_prefix",
             is_custom,
@@ -1204,9 +1155,7 @@ class ImageGeneratorPlugin(Star):
         """Check permissions, then run one text request per user at a time."""
         if error := self._register_user(event):
             return [Plain(error)]
-        conf, preset, target = self.text_conf, request["preset"], request["target"]
-        if not conf.get("enabled", True):
-            return [Plain("生文字功能已关闭。")]
+        preset, target = request["preset"], request["target"]
         if preset == "自定义":
             if not request["prompt"]:
                 return [
@@ -1237,13 +1186,7 @@ class ImageGeneratorPlugin(Star):
         """Collect the member's messages if needed, then bill and generate once."""
         self._refresh_model_capabilities()
         preset, target = request["preset"], request["target"]
-        progress = str(
-            self.text_conf.get("generating_msg_template")
-            or "✍️ 收到请求，正在生成 [{preset}]..."
-        )
-        if preset == "自定义":
-            progress = progress.replace(" [{preset}]", "").replace("[{preset}]", "")
-        progress = progress.replace("{preset}", "" if preset == "自定义" else preset)
+        progress = self._progress_text("✍️", preset)
         billing = getattr(self, "billing", None)
         profile: dict[str, str] = {}
         try:
@@ -1326,22 +1269,14 @@ class ImageGeneratorPlugin(Star):
             yield event.chain_result(result)
 
     def _resolve_file_command(self, raw: str) -> tuple[str, str] | None:
-        """Match a file generation command (/生文件 /生成文件 /文件 and the configured prefixes)."""
+        """Match a file generation command: /生文件, /生成文件 or /文件."""
         text = self._clean_message(raw)
         if not text:
             return None
         lower_text = text.lower()
-        prefixes: dict[str, str] = dict(self._FILE_COMMANDS)
-        extra = getattr(self, "file_conf", {}).get("extra_prefix", ["生文件"])
-        if isinstance(extra, str):
-            extra = [extra]
-        for item in extra or []:
-            cleaned = str(item).strip().lstrip("/")
-            if cleaned:
-                prefixes.setdefault(cleaned.lower(), "auto")
-        for prefix in sorted(prefixes, key=len, reverse=True):
+        for prefix, target in self._FILE_COMMANDS.items():
             if lower_text == prefix or lower_text.startswith(prefix + " "):
-                return prefixes[prefix], text[len(prefix) :].strip()
+                return target, text[len(prefix) :].strip()
         return None
 
     def _resolve_audio_command(self, raw: str) -> str | None:
@@ -1354,15 +1289,8 @@ class ImageGeneratorPlugin(Star):
             The command arguments, or None when this is not an audio command.
         """
         text = self._clean_message(raw)
-        prefixes = getattr(self, "audio_conf", {}).get("extra_prefix", ["生音频"])
-        if isinstance(prefixes, str):
-            prefixes = [prefixes]
-        for prefix in sorted(
-            {"生音频", "音频", *(str(p).strip().lstrip("/") for p in prefixes or [])},
-            key=len,
-            reverse=True,
-        ):
-            if prefix and (text == prefix or text.startswith(prefix + " ")):
+        for prefix in self._AUDIO_COMMANDS:
+            if text == prefix or text.startswith(prefix + " "):
                 return text[len(prefix) :].strip()
         return None
 
@@ -1378,8 +1306,6 @@ class ImageGeneratorPlugin(Star):
         """
         if error := self._register_user(event):
             return [Plain(error)]
-        if not getattr(self, "audio_conf", {}).get("enabled", True):
-            return [Plain("音频生成功能已关闭。")]
         parts = argument.split()
         if not parts:
             return [
@@ -1599,8 +1525,6 @@ class ImageGeneratorPlugin(Star):
             else self.video_conf
         )
         label = "音频" if kind == "audio" else "文件" if kind == "file" else "视频"
-        if not conf.get("enabled", True):
-            return [Plain(f"{label}生成功能已关闭。")]
         finish = control == "生成" and not start
         if start:
             # Collections are keyed by sender, so several members of one group
@@ -2082,7 +2006,7 @@ class ImageGeneratorPlugin(Star):
         tool_call: bool = False,
     ) -> list[Any]:
         """Deliver generated files, optional previews, fallback links, and text summary."""
-        attempts = media_attempts(self.file_conf, "file")
+        attempts = MEDIA_ATTEMPTS
         sent_files: list[str] = []
         failed_files: list[str] = []
         for out_path in result.paths:
@@ -2268,7 +2192,7 @@ class ImageGeneratorPlugin(Star):
                     return []
                 except Exception:  # noqa: BLE001
                     return self._audio_fallback(result.url)
-        attempts = media_attempts(self.audio_conf, "audio")
+        attempts = MEDIA_ATTEMPTS
         for attempt in range(attempts):
             try:
                 await event.send(
@@ -2319,8 +2243,6 @@ class ImageGeneratorPlugin(Star):
     ) -> list[Any]:
         self._set_completed_media_units(event, 0)
         self._refresh_model_capabilities()
-        if not self.video_conf.get("enabled", True):
-            return [Plain("视频生成功能已关闭。")]
         try:
             prepared = self.video_mgr.prepare(
                 prompt, images, audios or [], videos or [], duration, options
@@ -2482,7 +2404,7 @@ class ImageGeneratorPlugin(Star):
         send_fallback_message: bool = True,
     ) -> list[Any]:
         """Retry a real video delivery before falling back to its public URL."""
-        attempts = media_attempts(self.video_conf, "video")
+        attempts = MEDIA_ATTEMPTS
         for attempt in range(attempts):
             try:
                 # Keep the video send isolated: a later success-text failure
@@ -2596,12 +2518,6 @@ class ImageGeneratorPlugin(Star):
         self._set_completed_media_units(event, 0)
         if error := self._register_user(event):
             yield error
-            return
-        if not self.video_conf.get("enable_llm_tool", True):
-            yield "视频生成函数工具已停用。"
-            return
-        if not self.video_conf.get("enabled", True):
-            yield "视频生成功能已关闭。"
             return
         if self._terminating:
             yield "视频插件正在重载，请稍后再试。"
@@ -2736,11 +2652,6 @@ class ImageGeneratorPlugin(Star):
         self._set_completed_media_units(event, 0)
         if error := self._register_user(event):
             yield error
-            return
-        if not self.file_conf.get("enabled", True) or not self.file_conf.get(
-            "enable_llm_tool", True
-        ):
-            yield "生文件函数工具已关闭。"
             return
         if self._terminating:
             yield "插件正在重载，请稍后再试。"
@@ -2919,11 +2830,6 @@ class ImageGeneratorPlugin(Star):
         parameters = supplied(
             {key: value for key, value in locals().items() if key in AUDIO}
         )
-        if not self.audio_conf.get("enabled", True) or not self.audio_conf.get(
-            "enable_llm_tool", True
-        ):
-            yield "生音频工具已关闭。"
-            return
         if mode not in {"朗读", "提示词"} or (
             audio_type and audio_type not in AUDIO_TYPES
         ):
@@ -3036,9 +2942,6 @@ class ImageGeneratorPlugin(Star):
         self._set_completed_media_units(event, 0)
         if error := self._register_user(event):
             yield error
-            return
-        if not self.conf.get("enable_llm_tool", True):
-            yield "图片生成函数工具当前已在插件配置中停用。"
             return
 
         uid = self._tool_cooldown_key(event, "image")

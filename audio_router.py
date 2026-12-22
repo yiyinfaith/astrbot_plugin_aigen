@@ -161,7 +161,7 @@ def select_audio_route(
             raise VideoError("此音频类型需要至少一段参考音频。")
         if route in {"audio_editing", "speech_editing"} and count != 1:
             raise VideoError("音频编辑和语音编辑需要恰好一段原始音频。")
-    from .config_manager import AUDIO_ADAPTER_DEFAULTS
+    from .config_manager import AUDIO_ADAPTER_DEFAULTS, audio_voice
     from .generation_capabilities import AUDIO, parameter_defaults, supplied
 
     effective = {
@@ -232,17 +232,7 @@ def select_audio_route(
         has_reference=bool(audios),
     )
     effective.update(validated)
-    rule_voice = str(rule.get("voice") or "").strip() if config.get("auto_route", True) else ""
-    explicit_voice = validated.get("voice") or (
-        rule_voice if rule_voice and rule_voice != "inherit" else ""
-    )
-    if explicit_voice:
-        voice_field = {
-            "minimax_speech": "minimax_voice",
-            "gemini_official": "gemini_voice",
-            "dashscope": "dashscope_voice",
-        }.get(effective.get("interface_mode"), "voice")
-        effective[voice_field] = explicit_voice
+    effective["voice"] = audio_voice(effective)
     effective["audio_route"] = route
     effective["audio_intent"] = options.mode
     return route, effective

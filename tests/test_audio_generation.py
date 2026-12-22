@@ -232,6 +232,11 @@ class AudioRoutingTest(unittest.TestCase):
         self,
     ):
         config = settings()["image_settings"]
+        # New installations use one model for both directions.
+        self.assertEqual(
+            image_router.select_image_route(config, [], "default")["model"], "default"
+        )
+        config["auto_route"] = True
         config["routes"][0].update(model="text-model", interface_mode="openai_response")
         config["routes"][1].update(model="edit-model", interface_mode="gemini_official")
         original = copy.deepcopy(config)
@@ -255,7 +260,6 @@ class AudioCollectionTest(unittest.IsolatedAsyncioTestCase):
         self.plugin.audio_conf.update(
             base_url="https://api.example.com",
             api_keys="test-key",
-            extra_prefix=["配音", "做声音"],
         )
         for rule in self.plugin.audio_conf["routes"]:
             if not rule["model"]:
@@ -318,7 +322,7 @@ class AudioCollectionTest(unittest.IsolatedAsyncioTestCase):
     async def test_audio_without_type_asks_then_bare_answer_is_not_counted_as_text(
         self,
     ):
-        await self.receive("/配音 朗读")
+        await self.receive("/生音频 朗读")
         await self.receive("原封不动读这一句。")
         await self.receive(chain=[Record("https://media.example.com/voice.wav")])
         finish, result = await self.receive("/生成")
@@ -349,7 +353,7 @@ class AudioCollectionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(event.sent), 2)
 
     async def test_prompt_with_audio_offers_conditional_generation_and_editing(self):
-        await self.receive("/做声音 提示词")
+        await self.receive("/音频 提示词")
         await self.receive("参考这个旋律生成雨声")
         await self.receive(chain=[Record("https://media.example.com/original.wav")])
         _, result = await self.receive("/生成")
@@ -414,7 +418,9 @@ class AudioCollectionTest(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         self.plugin.conf = settings()["image_settings"]
-        self.plugin.conf.update(base_url="https://api.example.com", api_keys="main-key")
+        self.plugin.conf.update(
+            base_url="https://api.example.com", api_keys="main-key", auto_route=True
+        )
         self.plugin.conf["routes"][0].update(
             model="text-image", api_keys="image-key-a\nimage-key-b"
         )
@@ -612,8 +618,10 @@ class AudioHTTPTest(unittest.IsolatedAsyncioTestCase):
                 api_keys="offline-key",
                 auto_route=False,
                 model="IndexTTS-2",
-                poll_interval=0.1,
             )
+            polling = patch.object(audio_api.AudioApiManager, "poll_interval", 0.1)
+            polling.start()
+            self.addCleanup(polling.stop)
             manager = audio_api.AudioApiManager(config, Path(tmp))
             try:
                 result = await manager.generate(

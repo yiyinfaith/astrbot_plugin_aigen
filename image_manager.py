@@ -19,7 +19,7 @@ from .utils import (
     ensure_public_url,
     read_image_response,
 )
-from .config_manager import media_attempts
+from .config_manager import MEDIA_ATTEMPTS
 
 # Set while loading an image URL typed by a user, which must stay on the internet.
 # The dict records why a URL was rejected so the user can be told.
@@ -33,7 +33,7 @@ class UnsafeImageUrlError(ValueError):
 class ImageManager:
     def __init__(self, config: dict):
         self.proxy = config.get("proxy_url") if config.get("use_proxy") else None
-        self.max_retries = media_attempts(config, "image") - 1
+        self.max_retries = MEDIA_ATTEMPTS - 1
         self.timeout = config.get("timeout", 60)
 
     async def _download_image(

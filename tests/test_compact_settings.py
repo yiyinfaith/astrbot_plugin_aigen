@@ -51,7 +51,6 @@ class ArtifactRetryTest(unittest.IsolatedAsyncioTestCase):
                 "model": "custom",
                 "auto_route": False,
                 "interface_mode": "custom_endpoint",
-                "audio_delivery_retries": 3,
             },
             Path(self.directory.name),
         )
@@ -82,7 +81,7 @@ class ArtifactRetryTest(unittest.IsolatedAsyncioTestCase):
                 behavior.audio_router.AudioOptions(prompt="read"), []
             )
         self.assertEqual(raised.exception.url, self.base + "/result.wav")
-        self.assertEqual((self.posts, self.gets), (1, 3))
+        self.assertEqual((self.posts, self.gets), (1, 2))
         self.assertFalse(list(Path(self.directory.name).rglob("*.part")))
 
     async def test_invalid_audio_is_never_retried_or_offered_as_completed_link(self):
@@ -94,23 +93,19 @@ class ArtifactRetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.posts, self.gets), (1, 1))
 
     async def test_image_input_and_result_download_use_same_attempt_limit(self):
-        input_manager = behavior.ImageManager(
-            {"image_delivery_retries": 3, "download_retries": 99}
-        )
-        result_manager = behavior.image_api.ApiManager(
-            {"image_delivery_retries": 3, "result_image_download_retries": 99}
-        )
+        input_manager = behavior.ImageManager({})
+        result_manager = behavior.image_api.ApiManager({})
         try:
             with patch.object(behavior.asyncio, "sleep", new=AsyncMock()):
                 self.assertIsNone(
                     await input_manager._download_image(self.base + "/input.png")
                 )
-                self.assertEqual(self.gets, 3)
+                self.assertEqual(self.gets, 2)
                 with self.assertRaises(behavior.image_api.ImageDownloadError):
                     await result_manager._download_result_image(
                         self.base + "/result.png", base_url=self.base
                     )
-                self.assertEqual(self.gets, 6)
+                self.assertEqual(self.gets, 4)
         finally:
             if result_manager._session:
                 await result_manager._session.close()
@@ -121,7 +116,7 @@ class ArtifactRetryTest(unittest.IsolatedAsyncioTestCase):
                 get=unittest.mock.Mock(side_effect=OSError("offline"))
             )
             session.close = AsyncMock()
-            manager = behavior.image_api.ApiManager({"image_delivery_retries": 3})
+            manager = behavior.image_api.ApiManager({})
             manager._get_session = AsyncMock(return_value=session)
             with (
                 patch.object(
@@ -135,13 +130,13 @@ class ArtifactRetryTest(unittest.IsolatedAsyncioTestCase):
                     base_url="https://api.test",
                     proxy=proxy,
                 )
-            self.assertEqual(session.get.call_count, 3)
+            self.assertEqual(session.get.call_count, 2)
 
     async def test_audio_delivery_failure_returns_link_after_voice_and_file_attempts(
         self,
     ):
         plugin = behavior.plugin_class().__new__(behavior.plugin_class())
-        plugin.audio_conf = {"audio_delivery_retries": 3}
+        plugin.audio_conf = {}
         plugin.audio_mgr = SimpleNamespace(
             prepare=lambda *args: None,
             generate=AsyncMock(
@@ -156,6 +151,6 @@ class ArtifactRetryTest(unittest.IsolatedAsyncioTestCase):
         result = await plugin._generate_audio(
             event, behavior.audio_router.AudioOptions(prompt="read"), [], tool_call=True
         )
-        self.assertEqual(event.send.await_count, 4)
+        self.assertEqual(event.send.await_count, 3)
         self.assertIn(self.base + "/result.wav", result[0].text)
         plugin.audio_mgr.generate.assert_awaited_once()

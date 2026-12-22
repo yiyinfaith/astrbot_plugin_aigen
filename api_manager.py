@@ -15,7 +15,7 @@ from PIL import Image as PILImage
 from typing import List, Dict
 from astrbot.api import logger
 from .billing import track
-from .config_manager import media_attempts
+from .config_manager import MEDIA_ATTEMPTS
 from .generation_params import (
     detect_aspect_ratio_from_image,
     openai_size_for_generation,
@@ -1752,12 +1752,8 @@ class ApiManager:
         proxy = self._get_request_proxy(img_url, proxy)
 
         session = await self._get_session()
-        request_timeout = max(30, int(self.config.get("timeout", 120)))
-        configured_timeout = int(
-            self.config.get("result_image_download_timeout", 0) or 0
-        )
-        timeout_val = max(30, configured_timeout or request_timeout, request_timeout)
-        attempts = media_attempts(self.config, "image")
+        timeout_val = max(30, int(self.config.get("timeout", 120)))
+        attempts = MEDIA_ATTEMPTS
         timeout = aiohttp.ClientTimeout(
             total=timeout_val,
             sock_read=timeout_val,

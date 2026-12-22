@@ -19,7 +19,7 @@ import aiohttp
 from astrbot.api import logger
 
 from .billing import modality_tokens, track
-from .config_manager import media_attempts
+from .config_manager import MEDIA_ATTEMPTS
 from .file_inputs import CollectedFile, guess_mime_type, sanitize_upload_name
 from .file_local_tools import FileLocalToolbox
 from .file_router import (
@@ -110,15 +110,6 @@ def _without_links(text: str, urls: set[str]) -> str:
             continue
         lines.append(_MARKDOWN_LINK_RE.sub(label, line))
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
-
-
-def file_request_timeout(effective: dict) -> int:
-    """Seconds one file generation request may take (request_timeout, default 600)."""
-    try:
-        value = int(effective.get("request_timeout", 600) or 600)
-    except (TypeError, ValueError):
-        value = 600
-    return min(3600, max(30, value))
 
 
 def _safe_nonneg_int(val: Any) -> int | None:
@@ -337,6 +328,9 @@ class FileApiManager(VideoApiManager):
     """Run file generation/processing via model built-in tools or local Office/PDF tools."""
 
     label = "生文件"
+    # A sandbox turn writes and runs code (python-docx, LibreOffice...) before it answers:
+    # minutes, not the global single-request timeout.
+    request_timeout = 600
 
     def __init__(self, config: dict, data_dir: Path):
         super().__init__(
@@ -399,7 +393,7 @@ class FileApiManager(VideoApiManager):
                 raise VideoError(f"不支持的生文件接口模式：{mode}")
             self.file_endpoint(effective)
             if not self._normalize_keys(effective.get("api_keys")):
-                raise VideoError("请先在「生文件设置」中配置 API Keys。")
+                raise VideoError("请先在「全局设置」或「生文件设置」中填写 API Keys。")
         return tool_mode, effective
 
     async def generate(
@@ -437,7 +431,7 @@ class FileApiManager(VideoApiManager):
 
             key = await self.get_key()
             if not key:
-                raise VideoError("请先在「生文件设置」中配置 API Keys。")
+                raise VideoError("请先在「全局设置」或「生文件设置」中填写 API Keys。")
 
             if tool_mode == "builtin":
                 return await self._run_builtin_mode(
@@ -482,9 +476,6 @@ class FileApiManager(VideoApiManager):
             url,
             effective.get("proxy_url") if effective.get("use_proxy") else None,
         )
-        # A sandbox turn writes and runs code (python-docx, LibreOffice...) before it answers:
-        # minutes, not the global single-request timeout.
-        timeout_sec = file_request_timeout(effective)
         session = await self._get_session()
         track(state="submitted")
         async with session.post(
@@ -493,7 +484,7 @@ class FileApiManager(VideoApiManager):
             headers=headers,
             proxy=proxy,
             allow_redirects=False,
-            timeout=aiohttp.ClientTimeout(total=timeout_sec),
+            timeout=aiohttp.ClientTimeout(total=self.request_timeout),
         ) as response:
             track(status=response.status)
             if 300 <= response.status < 400:
@@ -850,12 +841,7 @@ class FileApiManager(VideoApiManager):
 
         # Optional preview for returned PDF/Office files
         previews: list[Path] = []
-        if saved_paths and bool(
-            effective.get(
-                "enable_preview",
-                (effective.get("pdf") or {}).get("enable_preview", False),
-            )
-        ):
+        if saved_paths and effective.get("enable_preview"):
             toolbox = FileLocalToolbox(task_dir, effective, [], [])
             try:
                 previews = await toolbox.generate_previews(saved_paths)
@@ -1125,13 +1111,12 @@ class FileApiManager(VideoApiManager):
     async def _download_artifact(
         self, url: str, effective: dict, *, max_bytes: int
     ) -> tuple[bytes, str] | None:
-        attempts = media_attempts(effective, "file")
         timeout_sec = max(15, int(effective.get("timeout", 120) or 120))
         base_host = (urlsplit(str(effective.get("base_url") or "")).hostname or "").lower()
         use_proxy = effective.get("proxy_url") if effective.get("use_proxy") else None
         session = await self._get_session()
 
-        for attempt in range(attempts):
+        for attempt in range(MEDIA_ATTEMPTS):
             try:
                 current = url
                 ensure_safe_artifact_url(current, base_host)
@@ -1178,11 +1163,11 @@ class FileApiManager(VideoApiManager):
                 logger.warning(
                     "Artifact download failed (attempt %d/%d) for %s: %s",
                     attempt + 1,
-                    attempts,
+                    MEDIA_ATTEMPTS,
                     redact_url_for_log(url)[:120],
                     exc,
                 )
-                if attempt + 1 < attempts:
+                if attempt + 1 < MEDIA_ATTEMPTS:
                     await asyncio.sleep(min(1.0 * (attempt + 1), 3.0))
         return None
 

@@ -247,8 +247,8 @@ class TextModuleTest(unittest.IsolatedAsyncioTestCase):
         self.conf["max_msg_count"] = 2
         latest = await history.collect(event, "123", 50)
         self.assertEqual((latest.texts, self.bot.pages), (["第7句", "第9句"], pages))
-        self.conf["history_cache_minutes"] = 0
-        await history.collect(event, "123", 1)
+        with patch.object(chat_history, "CACHE_SECONDS", 0):
+            await history.collect(event, "123", 1)
         self.assertEqual(self.bot.pages, pages + 1)
 
     async def test_time_limit_uses_partial_history_and_later_continues(self):
@@ -304,9 +304,6 @@ class TextModuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("QQ（OneBot）群聊", await self.send(mention("画像")))
         hint = TextEvent([Plain("/正画像")], "正画像", woken=True)
         self.assertIn("用法：正画像 @群友", await self.send(hint))
-        self.conf["enabled"] = False
-        silent = mention("画像", bot=self.bot)
-        self.assertEqual((await self.send(silent), silent.stopped), ("", False))
 
     async def test_same_user_cannot_start_two_requests_at_once(self):
         gate = asyncio.Event()

@@ -20,7 +20,7 @@ from PIL import Image
 
 from .api_manager import ApiManager, _image_url_expiry as _url_expiry
 from .billing import track
-from .config_manager import media_attempts
+from .config_manager import MEDIA_ATTEMPTS
 from .generation_capabilities import prune_template_parameters, validate_options
 from .utils import (
     MAX_IMAGE_BYTES,
@@ -140,7 +140,7 @@ def json_path(value, path: str):
 
 def endpoint(base: str, path: str) -> str:
     if not base.strip():
-        raise VideoError("请先配置生视频接口地址。")
+        raise VideoError("请先在「全局设置」或「生视频设置」中填写接口地址。")
     parsed = urlsplit(base.strip())
     if (
         parsed.scheme not in {"http", "https"}
@@ -373,6 +373,13 @@ def render_template(value, values: dict):
 
 
 class VideoApiManager(ApiManager):
+    """Submit, poll and download asynchronous video tasks."""
+
+    # Seconds between two status queries, and per artifact download.
+    poll_interval = 5.0
+    download_timeout = 300
+    max_download_mb = 100
+
     def __init__(self, config: dict, data_dir: Path):
         super().__init__(config)
         self.data_dir = Path(data_dir) / "video"
@@ -1179,7 +1186,7 @@ class VideoApiManager(ApiManager):
         endpoint(base, query.replace("{task_id}", "check"))
         key = await self.get_key()
         if not key:
-            raise VideoError("请配置生视频 API Key。")
+            raise VideoError("请先在「全局设置」或「生视频设置」中填写 API Keys。")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         job = self.data_dir / (uuid.uuid4().hex + ".json")
         # No retries for POST: network ambiguity must not cause a second charge.
@@ -1206,7 +1213,7 @@ class VideoApiManager(ApiManager):
         }
         record_saved = await self._save_job_record(job, info)
         deadline = time.monotonic() + max(1, int(self.config.get("poll_timeout", 900)))
-        interval = max(1.0, float(self.config.get("poll_interval", 5)))
+        interval = self.poll_interval
         success = {"completed", "succeeded", "success"}
         failure = {
             "failed",
@@ -1320,16 +1327,9 @@ class VideoApiManager(ApiManager):
         ):
             raise VideoError("视频结果必须是有效的 HTTP(S) 下载地址。")
         path = self.data_dir / (uuid.uuid4().hex + ".mp4")
-        timeout = max(
-            1,
-            int(
-                self.config.get("result_video_download_timeout")
-                or self.config.get("timeout")
-                or 300
-            ),
-        )
-        attempts = media_attempts(self.config, "video")
-        max_size = max(1, int(self.config.get("max_video_size_mb") or 100)) * 1024 * 1024
+        timeout = self.download_timeout
+        attempts = MEDIA_ATTEMPTS
+        max_size = self.max_download_mb * 1024 * 1024
         # Public artifact URLs never receive the API key, even on the same host.
         # Authorization is reserved for the OpenAI ownership-checked /content URL.
         b = urlsplit(base)

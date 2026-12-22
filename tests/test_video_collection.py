@@ -37,7 +37,6 @@ class VideoCollectionTest(unittest.IsolatedAsyncioTestCase):
             if not rule["model"]:
                 rule["model"] = "provider-" + rule["__template_key"]
         self.config["duration"] = 1
-        self.config["extra_prefix"] = ["做视频", "做视频 快速"]
         self.plugin.video_conf = self.config
         self.real = api.VideoApiManager(self.config, Path("unused"))
         self.plugin.video_mgr.prepare = Mock(wraps=self.real.prepare)
@@ -75,7 +74,7 @@ class VideoCollectionTest(unittest.IsolatedAsyncioTestCase):
         event.get_group_id = lambda: group
         event.unified_msg_origin = origin
         result = [x async for x in self.plugin.on_preset_request(event)]
-        if text.startswith("/生视频") and not event.stopped:
+        if text.startswith(("/生视频", "/生成视频", "/视频")) and not event.stopped:
             result = [x async for x in self.plugin.video_command(event)]
         return event, result
 
@@ -280,36 +279,36 @@ class VideoCollectionTest(unittest.IsolatedAsyncioTestCase):
             ["https://media.test/a.png"],
         )
 
-    async def test_prefix_lists_longest_match_restart_and_cancel(self):
-        start, result = await self.receive("/做视频 快速 猫")
+    async def test_every_alias_restarts_and_cancels(self):
+        start, result = await self.receive("/生成视频 猫")
         self.assertEqual(result, [])
         self.assertTrue(start.sent)
         await self.receive("犬")
-        await self.receive("/做视频 新的提示词")
+        await self.receive("/视频 新的提示词")
         await self.receive("/生成")
         self.assertEqual(
             self.plugin.video_mgr.generate.await_args.args[0], "新的提示词"
         )
-        await self.receive("/做视频")
+        await self.receive("/视频")
         await self.receive("/取消")
         _, result = await self.receive("/生成")
         self.assertIn("没有正在收集", result[0][0].text)
 
     async def test_unprefixed_material_does_not_restart_when_prefix_is_required(self):
         await self.receive("/生视频 第一段")
-        for text in ("生视频 第二段", "生成视频 第三段", "做视频 第四段"):
+        for text in ("生视频 第二段", "生成视频 第三段", "视频 第四段"):
             event, result = await self.receive(text)
             self.assertEqual((event.sent, result), ([], []))
         await self.receive("/生成")
         self.assertEqual(
             self.plugin.video_mgr.generate.await_args.args[0],
-            "第一段 生视频 第二段 生成视频 第三段 做视频 第四段",
+            "第一段 生视频 第二段 生成视频 第三段 视频 第四段",
         )
 
-    async def test_custom_prefix_without_slash_can_restart_when_allowed(self):
-        self.config["custom_prompt_need_prefix"] = False
+    async def test_command_without_slash_can_restart_when_allowed(self):
+        self.plugin.conf["custom_prompt_need_prefix"] = False
         await self.receive("/生视频 旧提示词")
-        start, _ = await self.receive("做视频 新提示词")
+        start, _ = await self.receive("生视频 新提示词")
         self.assertTrue(start.sent)
         await self.receive("/生成")
         self.assertEqual(self.plugin.video_mgr.generate.await_args.args[0], "新提示词")
@@ -356,7 +355,7 @@ class VideoCollectionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_configured_timer_expires_and_material_does_not_reset_deadline(self):
         self.config["collection_timeout_seconds"] = 1
-        start, _ = await self.receive("/做视频")
+        start, _ = await self.receive("/视频")
         self.assertEqual(
             start.sent[0][0].text,
             "请发送材料，录入阶段发送“/设置”可设置详细参数，最后发送“/生成”开始生成视频，1秒超时",
@@ -386,7 +385,7 @@ class VideoCollectionTest(unittest.IsolatedAsyncioTestCase):
     async def test_restart_cancels_old_timer_and_expiry_is_isolated_per_sender(self):
         await self.receive("/生视频 旧提示词")
         old = next(iter(self.plugin._video_collections.values()))
-        await self.receive("/做视频 新提示词")
+        await self.receive("/视频 新提示词")
         new = next(iter(self.plugin._video_collections.values()))
         self.assertIsNot(new, old)
         await asyncio.gather(old["timer"], return_exceptions=True)

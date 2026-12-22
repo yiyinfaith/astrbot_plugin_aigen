@@ -10,7 +10,6 @@ import aiohttp
 from astrbot.api import logger
 
 from .billing import track
-from .chat_history import clamp
 from .file_api_manager import FileApiManager
 from .generation_capabilities import parameter_defaults, validate_options
 from .model_capabilities import allows, has_range, merge_model_ranges
@@ -19,6 +18,7 @@ from .video_router import VideoError
 
 API_MODES = {"openai_chat", "openai_response", "gemini_official", "custom_endpoint"}
 RETRY_STATUSES = {429, 500, 502, 503, 504}
+RETRY_TIMES = 2
 
 
 @dataclass
@@ -34,6 +34,7 @@ class TextApiManager(FileApiManager):
     """Send one system prompt and one user message, then return the answer."""
 
     label = "生文字"
+    request_timeout = 300
 
     def prepare(self) -> dict:
         """Validate settings before anything is billed.
@@ -59,7 +60,7 @@ class TextApiManager(FileApiManager):
         )
         self.file_endpoint(effective)
         if not self._normalize_keys(effective.get("api_keys")):
-            raise VideoError("请先在「生文字设置」中配置 API Keys。")
+            raise VideoError("请先在「全局设置」或「生文字设置」中填写 API Keys。")
         return effective
 
     @staticmethod
@@ -86,8 +87,7 @@ class TextApiManager(FileApiManager):
     async def _ask_api(self, effective: dict, system: str, prompt: str) -> str:
         url = self.file_endpoint(effective)
         body = self._build_body(effective, system, prompt)
-        retries = clamp(effective.get("retry_times", 2), 2, 0, 5)
-        for attempt in range(retries + 1):
+        for attempt in range(RETRY_TIMES + 1):
             key = await self.get_key()
             try:
                 data = await self._post_model_json(url, effective, key, body)
@@ -95,14 +95,14 @@ class TextApiManager(FileApiManager):
                 raise VideoError("等待模型回复超时。") from exc
             except (VideoHttpError, aiohttp.ClientConnectionError) as exc:
                 status = getattr(exc, "status", None)
-                if attempt >= retries or (
+                if attempt >= RETRY_TIMES or (
                     status is not None and status not in RETRY_STATUSES
                 ):
                     raise
                 logger.warning(
                     "Text request failed (%d/%d), retrying: %s",
                     attempt + 1,
-                    retries + 1,
+                    RETRY_TIMES + 1,
                     exc,
                 )
                 await asyncio.sleep(min(1.0 * (attempt + 1), 3.0))

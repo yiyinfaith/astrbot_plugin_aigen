@@ -177,13 +177,14 @@ class AudioPresetCollectionTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("2段提示词", finish.sent[0][0].text)
 
-    async def test_audio_preset_prefix_switch_and_group_owner_are_respected(self):
-        event, result = await self.receive("轻声")
-        self.assertFalse(event.stopped)
-        self.assertEqual(result, [])
-        self.plugin.audio_conf["preset_need_prefix"] = False
-        _, result = await self.receive("轻声")
-        self.assertEqual(result, [])
+    async def test_audio_presets_need_a_prefix_and_record_per_member(self):
+        # An audio preset starts a recording, so ordinary text never triggers it,
+        # whatever the shared preset switch says.
+        for switch in (True, False):
+            self.plugin.conf["preset_need_prefix"] = switch
+            event, result = await self.receive("轻声")
+            self.assertEqual((event.stopped, result), (False, []))
+        await self.receive("/轻声")
         # Another member may record at the same time; materials stay separate.
         await self.receive("/轻声讲述", sender="another-user")
         await self.receive("only mine", sender="another-user")
@@ -280,7 +281,6 @@ class VideoRouteHTTPTest(unittest.IsolatedAsyncioTestCase):
                 base_url=main_base,
                 api_keys="must-not-leak-main-key",
                 duration=1,
-                poll_interval=0.1,
             )
             config["routes"][0].update(
                 model="minimax_h3_lightx2v_no_pic",
@@ -290,6 +290,9 @@ class VideoRouteHTTPTest(unittest.IsolatedAsyncioTestCase):
                 resolution="480p",
                 aspect_ratio="16:9",
             )
+            polling = patch.object(behavior.api.VideoApiManager, "poll_interval", 0.1)
+            polling.start()
+            self.addCleanup(polling.stop)
             manager = behavior.api.VideoApiManager(config, Path(directory))
             try:
                 for _ in range(3):

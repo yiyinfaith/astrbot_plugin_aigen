@@ -310,6 +310,9 @@ class VideoLifecycleTest(unittest.IsolatedAsyncioTestCase):
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
         await site.start()
         self.base = "http://127.0.0.1:" + str(site._server.sockets[0].getsockname()[1])
+        polling = patch.object(VideoApiManager, "poll_interval", 0.1)
+        polling.start()
+        self.addCleanup(polling.stop)
         self.manager = VideoApiManager(
             {
                 "interface_mode": "openai_video",
@@ -319,7 +322,6 @@ class VideoLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 "duration": 1,
                 "resolution": "480p",
                 "aspect_ratio": "16:9",
-                "poll_interval": 1,
                 "poll_timeout": 10,
                 "use_stream": True,
                 "auto_route": False,
@@ -427,8 +429,7 @@ class VideoLifecycleTest(unittest.IsolatedAsyncioTestCase):
             sum(args.args[0] == "POST" for args in request.await_args_list), 1
         )
 
-    async def test_download_retries_use_configured_total_attempts(self):
-        self.manager.config["video_delivery_retries"] = 2
+    async def test_download_retries_stop_after_two_attempts(self):
         self.download_failures = 1
         result = await self.manager.generate("hello", [])
         self.assertEqual(result.path.read_bytes(), MP4)

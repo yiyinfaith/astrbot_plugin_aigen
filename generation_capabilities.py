@@ -6,6 +6,7 @@ import json
 import math
 from dataclasses import dataclass, replace
 
+from .config_manager import audio_voice
 from .video_router import VideoError
 
 
@@ -389,7 +390,7 @@ def parameter_specs(
             specs["voice"] = Parameter(
                 "音色",
                 menu=(
-                    config.get("minimax_voice", "male-qn-qingse"),
+                    audio_voice(config),
                     "female-shaonv",
                     "male-qn-jingying",
                 ),
@@ -513,16 +514,7 @@ def effective_defaults(kind: str, config: dict) -> dict:
     for key in parameter_specs(kind, config, has_reference=True):
         source = "image_resolution" if kind == "image" and key == "resolution" else key
         if kind == "audio" and key == "voice":
-            source = {
-                "minimax_speech": "minimax_voice",
-                "gemini_official": "gemini_voice",
-                "dashscope": "dashscope_voice",
-            }.get(config.get("interface_mode"), key)
-        if kind == "file" and key == "enable_preview":
-            defaults[key] = config.get(
-                "enable_preview",
-                (config.get("pdf") or {}).get("enable_preview", False),
-            )
+            defaults[key] = audio_voice(config)
             continue
         defaults[key] = (
             config.get(key, config.get(source, "上游默认"))
@@ -639,12 +631,12 @@ def describe_capabilities(kind: str, config: dict) -> dict:
     elif kind == "file":
         info["tool_mode"] = config.get("tool_mode", "builtin")
         info["local_formats"] = {
-            "word": bool((config.get("word") or {}).get("enable", True)),
-            "excel": bool((config.get("excel") or {}).get("enable", True)),
+            "word": True,
+            "excel": True,
             "excel_script": bool(
                 (config.get("excel") or {}).get("allow_local_excel_script", False)
             ),
-            "ppt": bool((config.get("ppt") or {}).get("enable", True)),
+            "ppt": True,
             "pdf": True,
         }
         from .model_capabilities import has_range
@@ -672,8 +664,6 @@ def build_menu(
     if kind == "video" and config.get("_long_model") and "duration" in specs:
         long_config = {**config, "model": config["_long_model"]}
         long_config.pop("supported_ranges", None)
-        if config.get("_long_interface_mode") not in {None, "", "inherit"}:
-            long_config["interface_mode"] = config["_long_interface_mode"]
         from .model_capabilities import merge_model_ranges
 
         long_config = merge_model_ranges(long_config, config["_long_model"])
@@ -758,13 +748,6 @@ def configured_capabilities(kind: str, config: dict) -> str:
     section_defaults = parameter_defaults(config, include_adapter=kind == "audio")
     config = {**config, **section_defaults}
     config = merge_model_ranges(config, str(config.get("model", "")))
-    voice_field = {
-        "minimax_speech": "minimax_voice",
-        "gemini_official": "gemini_voice",
-        "dashscope": "dashscope_voice",
-    }
-    if kind == "audio" and "voice" in section_defaults:
-        config[voice_field.get(config.get("interface_mode"), "voice")] = config["voice"]
     result = [describe_capabilities(kind, config)]
     if config.get("auto_route", True):
         rules = config.get("routes", [])
@@ -775,18 +758,10 @@ def configured_capabilities(kind: str, config: dict) -> str:
             for key, value in rule.items():
                 if value is not None and value != "" and value != "inherit":
                     effective[key] = value
-            rule_defaults = parameter_defaults(rule, include_adapter=kind == "audio")
-            effective.update(rule_defaults)
+            effective.update(
+                parameter_defaults(rule, include_adapter=kind == "audio")
+            )
             effective = merge_model_ranges(effective, str(effective.get("model", "")))
-            if kind == "audio" and (
-                (rule.get("voice") and rule.get("voice") != "inherit")
-                or "voice" in rule_defaults
-                or "voice" in section_defaults
-            ):
-                if "voice" in effective:
-                    effective[voice_field.get(effective.get("interface_mode"), "voice")] = (
-                        effective["voice"]
-                    )
             info = describe_capabilities(kind, effective)
             info["route"] = rule.get("__template_key")
             if kind == "audio":
@@ -797,8 +772,6 @@ def configured_capabilities(kind: str, config: dict) -> str:
             if kind == "video" and rule.get("long_model"):
                 effective["model"] = rule["long_model"]
                 effective.pop("supported_ranges", None)
-                if rule.get("long_interface_mode") not in {None, "", "inherit"}:
-                    effective["interface_mode"] = rule["long_interface_mode"]
                 effective = merge_model_ranges(
                     effective, str(effective.get("model", ""))
                 )

@@ -19,6 +19,7 @@ import aiohttp
 
 from .audio_router import AUDIO_MODES, AudioOptions, select_audio_route
 from .billing import track
+from .config_manager import AUDIO_ADAPTER_DEFAULTS, MEDIA_ATTEMPTS, audio_voice
 from .generation_capabilities import AUDIO, prune_template_parameters, validate_options
 from .video_api_manager import (
     VideoApiManager,
@@ -49,9 +50,9 @@ class AudioDownloadError(VideoDownloadError):
 class AudioApiManager(VideoApiManager):
     """Share HTTP/key handling while keeping audio payloads and artifacts separate."""
 
-    def __init__(self, config: dict, data_dir: Path):
-        from .config_manager import AUDIO_ADAPTER_DEFAULTS
+    max_download_mb = 50
 
+    def __init__(self, config: dict, data_dir: Path):
         super().__init__(
             {
                 **AUDIO_ADAPTER_DEFAULTS,
@@ -61,10 +62,6 @@ class AudioApiManager(VideoApiManager):
         )
         self.data_dir = Path(data_dir) / "audio"
         self._route_managers = {}
-
-    def _max_audio_bytes(self) -> int:
-        """Read the size limit once for both inline and downloaded audio."""
-        return max(1, int(self.config.get("max_audio_size_mb") or 50)) * 1024 * 1024
 
     def prepare(self, options: AudioOptions, audios: list[str]):
         """Validate the route and payload before submitting a chargeable request.
@@ -167,7 +164,7 @@ class AudioApiManager(VideoApiManager):
             body = {
                 "model": model,
                 "input": text,
-                "voice": str(c.get("voice", "alloy")),
+                "voice": audio_voice(c),
                 "response_format": fmt,
                 "speed": speed,
             }
@@ -184,7 +181,7 @@ class AudioApiManager(VideoApiManager):
                 "text": text,
                 "stream": False,
                 "voice_setting": {
-                    "voice_id": str(c.get("minimax_voice", "male-qn-qingse")),
+                    "voice_id": audio_voice(c),
                     "speed": speed,
                 },
                 "audio_setting": {"sample_rate": 32000, "format": fmt, "channel": 1},
@@ -297,7 +294,7 @@ class AudioApiManager(VideoApiManager):
                 "model": model,
                 "modalities": ["text", "audio"],
                 "audio": {
-                    "voice": str(c.get("voice", "alloy")),
+                    "voice": audio_voice(c),
                     "format": "pcm16" if fmt == "pcm" else fmt,
                 },
                 "messages": [{"role": "user", "content": content}],
@@ -335,7 +332,7 @@ class AudioApiManager(VideoApiManager):
                     "speechConfig": {
                         "voiceConfig": {
                             "prebuiltVoiceConfig": {
-                                "voiceName": str(c.get("gemini_voice", "Kore"))
+                                "voiceName": audio_voice(c)
                             }
                         }
                     },
@@ -370,7 +367,7 @@ class AudioApiManager(VideoApiManager):
                 "model": model,
                 "input": {
                     "text": text,
-                    "voice": str(c.get("dashscope_voice", "Cherry")),
+                    "voice": audio_voice(c),
                     "language_type": c.get("language", "Auto"),
                 },
             }
@@ -427,11 +424,11 @@ class AudioApiManager(VideoApiManager):
                 "{source_audio}": audios[0] if audios else "",
                 "{target_audio}": audios[1] if len(audios) > 1 else "",
                 "{route}": route,
-                "{voice}": c.get("voice", "alloy"),
                 "{format}": fmt,
                 "{speed}": speed,
                 "{stream}": False,
                 **{"{" + key + "}": c[key] for key in AUDIO if key in c},
+                "{voice}": audio_voice(c),
             }
             body = render_template(
                 prune_template_parameters(template, "audio", template_values),
@@ -473,7 +470,9 @@ class AudioApiManager(VideoApiManager):
             or parsed.username
             or parsed.password
         ):
-            raise VideoError("请配置完整的生音频 HTTP(S) 接口地址。")
+            raise VideoError(
+                "请先在「全局设置」或「生音频设置」中填写完整的 HTTP(S) 接口地址。"
+            )
         if urlsplit(path).scheme or urlsplit(path).netloc:
             raise VideoError("音频接口路径请填写相对路径，域名在接口地址中配置。")
         root = parsed.path.rstrip("/")
@@ -570,7 +569,7 @@ class AudioApiManager(VideoApiManager):
         create, query, body, headers = self.build_request(text, audios)
         key = await self.get_key()
         if not key:
-            raise VideoError("请配置生音频 API Key。")
+            raise VideoError("请先在「全局设置」或「生音频设置」中填写 API Keys。")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         mode = self.config.get("interface_mode")
         # Chat/Gemini require inline bytes, not URL strings pretending to be Base64.
@@ -652,7 +651,7 @@ class AudioApiManager(VideoApiManager):
                     raw = bytearray()
                     async for chunk in response.content.iter_chunked(65536):
                         raw.extend(chunk)
-                        if len(raw) > self._max_audio_bytes():
+                        if len(raw) > self.max_download_mb * 1024 * 1024:
                             raise VideoError("音频输出超过下载大小上限。")
                     data = {"_raw": bytes(raw)}
             else:
@@ -771,7 +770,7 @@ class AudioApiManager(VideoApiManager):
                 )
             await asyncio.sleep(
                 min(
-                    max(0.1, float(self.config.get("poll_interval", 5))),
+                    self.poll_interval,
                     max(0, deadline - time.monotonic()),
                 )
             )
@@ -882,24 +881,21 @@ class AudioApiManager(VideoApiManager):
                     else "mp3"
                 )
             )
-            if not raw or len(raw) > self._max_audio_bytes():
+            if not raw or len(raw) > self.max_download_mb * 1024 * 1024:
                 raise VideoError("音频输出为空或超过大小上限。")
             track(state="completed")
             await asyncio.to_thread(path.write_bytes, raw)
         else:
             track(state="completed")
             try:
-                from .config_manager import media_attempts
-
-                attempts = media_attempts(self.config, "audio")
-                for attempt in range(attempts):
+                for attempt in range(MEDIA_ATTEMPTS):
                     try:
                         path = await self.download_audio(artifact_url)
                         break
                     except InvalidMediaError:
                         raise
                     except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-                        if attempt + 1 >= attempts:
+                        if attempt + 1 >= MEDIA_ATTEMPTS:
                             raise
                         await asyncio.sleep(min(attempt + 1, 3))
             except InvalidMediaError:
@@ -939,15 +935,8 @@ class AudioApiManager(VideoApiManager):
             raise VideoError("音频地址必须是有效 HTTP(S) URL。")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         path = self.data_dir / (uuid.uuid4().hex + ".part")
-        maximum = self._max_audio_bytes()
-        timeout = max(
-            1,
-            int(
-                self.config.get("result_audio_download_timeout")
-                or self.config.get("timeout")
-                or 300
-            ),
-        )
+        maximum = self.max_download_mb * 1024 * 1024
+        timeout = self.download_timeout
         base_host = (urlsplit(str(self.config.get("base_url") or "")).hostname or "").lower()
         session = await self._get_session()
         use_proxy = (

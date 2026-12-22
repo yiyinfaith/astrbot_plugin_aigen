@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 
@@ -32,12 +32,16 @@ class AsyncAudioResultTest(unittest.IsolatedAsyncioTestCase):
             "auto_route": False,
             "base_url": base,
             "api_keys": "offline-key",
-            "poll_interval": 0.1,
             "custom_create_path": "/audio/create",
             "custom_query_path": "/audio/tasks/{task_id}",
             "custom_body_template": '{"model":"{model}","text":"{text}"}',
             "custom_base64_path": "result.audio_base64",
         }
+        polling = patch.object(
+            behavior.audio_api.AudioApiManager, "poll_interval", 0.1
+        )
+        polling.start()
+        self.addCleanup(polling.stop)
         manager = behavior.audio_api.AudioApiManager(config, Path(directory))
 
         async def close():

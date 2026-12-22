@@ -143,9 +143,16 @@ def plugin_class():
         "Path": Path,
         "datetime": datetime,
         "timezone": timezone,
-        "media_attempts": importlib.import_module(
-            PACKAGE + ".config_manager"
-        ).media_attempts,
+        **{
+            name: getattr(importlib.import_module(PACKAGE + ".config_manager"), name)
+            for name in (
+                "CACHE_HOURS",
+                "LEGACY_TOOL_SWITCHES",
+                "MEDIA_ATTEMPTS",
+                "media_config",
+                "migrate_legacy_settings",
+            )
+        },
         "monotonic": monotonic,
         "Plain": Plain,
         "Node": Node,
@@ -759,7 +766,7 @@ class VideoPluginTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result, [])
         self.assertTrue(any(isinstance(chain[0], Video) for chain in finish.sent))
-        self.plugin.video_conf["preset_need_prefix"] = True
+        self.plugin.conf["preset_need_prefix"] = True
         self.plugin.video_mgr.generate.reset_mock()
         result = [
             reply async for reply in self.plugin.on_preset_request(Event([], "舞动"))
@@ -767,10 +774,34 @@ class VideoPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, [])
         self.plugin.video_mgr.generate.assert_not_awaited()
 
+    async def test_everyday_words_never_start_a_task_without_a_prefix(self):
+        self.plugin.conf["custom_prompt_need_prefix"] = False
+        self.plugin._collect_video_request = AsyncMock(return_value=[])
+        self.plugin._start_audio_request = AsyncMock(return_value=[])
+        for text in ("视频 发我一下", "音频 坏了", "文件 在群里", "视频", "文件"):
+            event = Event([], text)
+            self.assertEqual([x async for x in self.plugin.on_preset_request(event)], [])
+            self.assertFalse(event.stopped, text)
+        self.plugin._collect_video_request.assert_not_awaited()
+        self.plugin._start_audio_request.assert_not_awaited()
+        for text in ("生视频 海边", "生文件 周报", "/视频 海边", "/文件 周报"):
+            event = Event([], text)
+            async for _ in self.plugin.on_preset_request(event):
+                pass
+        for text in ("生音频 朗读", "/音频 朗读"):
+            async for _ in self.plugin.on_preset_request(Event([], text)):
+                pass
+        kinds = [
+            call.kwargs.get("kind", "video")
+            for call in self.plugin._collect_video_request.await_args_list
+        ]
+        # A prefixed /视频 is handled by the registered command instead.
+        self.assertEqual(kinds, ["video", "file", "file"])
+        self.assertEqual(self.plugin._start_audio_request.await_count, 2)
+
     async def test_local_video_send_falls_back_to_upstream_url_with_expiry(self):
         event = Event([])
         event.fail_video_send_always = True
-        self.plugin.video_conf["video_delivery_retries"] = 2
         self.plugin.video_mgr.generate.return_value = api.VideoResult(
             Path("generated.mp4"),
             "task",
@@ -796,7 +827,6 @@ class VideoPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_local_image_send_retries_before_url_fallback(self):
         event = Event([])
         event.fail_image_send_always = True
-        self.plugin.conf["image_delivery_retries"] = 2
         result = await self.plugin._deliver_image_result(
             event,
             b"image-bytes",
@@ -813,7 +843,6 @@ class VideoPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_llm_video_fallback_is_returned_to_bot_without_plugin_text(self):
         event = Event([])
         event.fail_video_send_always = True
-        self.plugin.video_conf["video_delivery_retries"] = 2
         self.plugin.video_mgr.generate.return_value = api.VideoResult(
             Path("generated.mp4"),
             "task",
@@ -833,7 +862,6 @@ class VideoPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_llm_image_fallback_is_returned_to_bot_without_plugin_text(self):
         event = Event([])
         event.fail_image_send_always = True
-        self.plugin.conf["image_delivery_retries"] = 2
         result = await self.plugin._deliver_image_result(
             event,
             b"image-bytes",
@@ -859,7 +887,7 @@ class VideoPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(event.sent[0][0], Image)
 
     async def test_generate_image_tool_sends_only_media(self):
-        self.plugin.conf.update({"enable_llm_tool": True, "model": "image"})
+        self.plugin.conf["model"] = "image"
         self.plugin.api_mgr = SimpleNamespace(
             call_api=AsyncMock(return_value=b"image-bytes")
         )
@@ -887,7 +915,7 @@ class VideoPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_generate_image_tool_returns_fallback_to_bot_without_sending_text(
         self,
     ):
-        self.plugin.conf.update({"enable_llm_tool": True, "model": "image"})
+        self.plugin.conf["model"] = "image"
         self.plugin.api_mgr = SimpleNamespace(
             call_api=AsyncMock(
                 side_effect=image_api.ImageDownloadError(

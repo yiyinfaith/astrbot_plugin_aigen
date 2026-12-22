@@ -320,10 +320,7 @@ def select_route(
         configured_long_model = rule.get("long_model", default_long)
         long_model = str(configured_long_model or "").strip()
         effective["_long_model"] = long_model
-        effective["_long_interface_mode"] = rule.get("long_interface_mode", "inherit")
-        # A long interface belongs to the concrete long-model selection.  If
-        # no long model is configured, keep using the short model and its
-        # interface even when the requested duration exceeds ten seconds.
+        # Without a long model, the short one also handles longer videos.
         route_defaults = parameter_defaults(rule)
         raw_requested_seconds = overrides.get(
             "duration",
@@ -353,12 +350,7 @@ def select_route(
                 value = value.strip()
             if value:
                 effective[key] = value
-        mode_key = "long_interface_mode" if is_long_model else "interface_mode"
-        mode = str(
-            rule.get(mode_key, "inherit" if is_long_model else "minimax") or ""
-        ).strip()
-        if mode in {"", "inherit"} and is_long_model:
-            mode = str(rule.get("interface_mode", "inherit") or "").strip()
+        mode = str(rule.get("interface_mode", "minimax") or "").strip()
         if mode not in {"", "inherit"}:
             effective["interface_mode"] = mode
         for key in ("resolution", "aspect_ratio"):
