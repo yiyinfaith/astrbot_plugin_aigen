@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from PIL import Image as PILImage
 from test_api_manager_urls import PACKAGE, load_api_manager
@@ -114,6 +114,9 @@ class Event(FakeEvent):
 
     def get_group_id(self):
         return "group"
+
+
+LOGGER = Mock()
 
 
 def plugin_class():
@@ -236,7 +239,7 @@ def plugin_class():
         "friendly_generation_error": utils.friendly_generation_error,
         "allows": model_capability_helpers.allows,
         "has_range": model_capability_helpers.has_range,
-        "logger": __import__("logging").getLogger("behavior"),
+        "logger": LOGGER,
         "aiohttp": __import__("aiohttp"),
     }
     exec(compile(tree, str(path), "exec"), namespace)  # noqa: S102

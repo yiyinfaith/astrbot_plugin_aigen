@@ -483,8 +483,9 @@ class VideoCollectionTest(unittest.IsolatedAsyncioTestCase):
         await self.receive("/生视频 猫")
         collection = next(iter(self.plugin._video_collections.values()))
         collection["deadline"] = monotonic() - 1
-        with self.assertLogs("behavior", level="ERROR"):
-            await asyncio.wait_for(asyncio.shield(collection["timer"]), 1)
+        behavior.LOGGER.exception.reset_mock()
+        await asyncio.wait_for(asyncio.shield(collection["timer"]), 1)
+        behavior.LOGGER.exception.assert_called_once()
         self.assertFalse(self.plugin._video_collections)
 
     async def test_failed_timely_finish_after_deadline_releases_expiry(self):

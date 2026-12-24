@@ -906,21 +906,21 @@ class ImageGeneratorPlugin(Star):
 
     @filter.command("AI充值", alias={"ai充值", "兑换AI卡密", "兑换ai卡密"}, prefix_optional=False)
     async def redeem_card_command(self, event: AstrMessageEvent, card: str = ""):
-        """兑换 AIGen 卡密并充值当前用户余额。用法：/AI充值 <卡密>，建议私聊兑换。"""
+        """<卡密>，兑换余额，建议私聊发送"""
         result = await self._registered_billing_command(event, "AI充值", card)
         if result is not None:
             yield result
 
     @filter.command("AI余额", alias={"ai余额"}, prefix_optional=False)
     async def balance_command(self, event: AstrMessageEvent):
-        """查询当前用户的 AIGen 余额和 AstrBot 用户 ID。用法：/AI余额。"""
+        """查询自己的余额和用户 ID"""
         result = await self._registered_billing_command(event, "AI余额")
         if result is not None:
             yield result
 
     @filter.command("AI账单", alias={"ai账单"}, prefix_optional=False)
     async def my_orders_command(self, event: AstrMessageEvent, page: str = ""):
-        """查询当前用户的 AIGen 生成账单。用法：/AI账单 [页码]，默认第 1 页。"""
+        """[页码]，查询自己的生成账单，默认第 1 页"""
         # Accept text so the plugin, not the framework, explains a bad page number.
         result = await self._registered_billing_command(event, "AI账单", str(page))
         if result is not None:
@@ -1260,7 +1260,7 @@ class ImageGeneratorPlugin(Star):
 
     @filter.command("生文字", prefix_optional=False)
     async def text_command(self, event: AstrMessageEvent):
-        """按提示词生成文字；同时 @群友 则分析其群聊记录。用法：/生文字 <提示词> [@群友] [查询轮数]。"""
+        """<提示词> [@群友] [查询轮数]，生成文字；@群友 时分析其群聊记录"""
         event.stop_event()
         request = self._resolve_text_command(
             event, self._event_message_text(event), True
@@ -2604,7 +2604,7 @@ class ImageGeneratorPlugin(Star):
 
     @filter.command("生文件", alias={"生成文件", "文件"}, prefix_optional=False)
     async def file_command(self, event: AstrMessageEvent):
-        """启动交互式文件生成与处理材料录入。用法：/生文件 [需求说明]，随后发文件/文字，最后发 /生成。"""
+        """[需求说明]，生成或处理文件；随后发送文件和文字，最后发 /生成"""
         event.stop_event()
         resolved = self._resolve_file_command(self._event_message_text(event))
         target, prompt = resolved if resolved else ("auto", "")
@@ -2718,7 +2718,7 @@ class ImageGeneratorPlugin(Star):
 
     @filter.command("生视频", alias={"生成视频", "视频"}, prefix_optional=False)
     async def video_command(self, event: AstrMessageEvent):
-        """根据文本、图片、音频和视频自动路由，支持引用、@头像和参数校验。"""
+        """[提示词]，生成视频；随后可发送图片、音频、视频，最后发 /生成"""
         prompt, preset_name, _ = self._resolve_video_prompt(
             self._event_message_text(event)
         )
@@ -2731,11 +2731,7 @@ class ImageGeneratorPlugin(Star):
 
     @filter.command("生音频", alias={"音频"}, prefix_optional=False)
     async def audio_command(self, event: AstrMessageEvent):
-        """Collect audio materials after a required reading/prompting selector.
-
-        Args:
-            event: Incoming AstrBot message event.
-        """
+        """<朗读|提示词> [音频类型]，生成音频；随后发送正文和材料，最后发 /生成"""
         event.stop_event()
         argument = self._resolve_audio_command(self._event_message_text(event))
         result = await self._start_audio_request(event, argument or "")
@@ -2744,7 +2740,7 @@ class ImageGeneratorPlugin(Star):
 
     @filter.command("清除失败项", prefix_optional=False)
     async def clear_failed_items_command(self, event: AstrMessageEvent):
-        """清除本人本次视频或音频录入中的失败记录。用法：/清除失败项，保留成功材料和参数。"""
+        """清除本次录入中失败的材料，保留成功的材料和参数"""
         event.stop_event()
         result = await self._collect_video_request(event)
         if result:
@@ -3075,7 +3071,7 @@ class ImageGeneratorPlugin(Star):
 
     @filter.command("生图", alias={"画图"}, prefix_optional=False)
     async def draw_command(self, event: AstrMessageEvent):
-        """根据提示词、图片或预设生成图片。用法：/生图 <提示词>，可附带或引用图片。"""
+        """<提示词>，生成图片，可附带或引用图片"""
         if error := self._register_user(event):
             yield event.chain_result([Plain(error)])
             return
@@ -3108,7 +3104,7 @@ class ImageGeneratorPlugin(Star):
         prefix_optional=True,
     )
     async def help_command(self, event: AstrMessageEvent):
-        """查看 AIGen 的生成、余额与卡密使用说明。用法：/AI帮助，以合并转发消息发送。"""
+        """查看生成、余额与卡密的使用说明"""
         if error := self._register_user(event):
             await event.send(event.chain_result([Plain(error)]))
             return

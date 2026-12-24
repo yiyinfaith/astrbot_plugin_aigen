@@ -1,5 +1,9 @@
 # 更新日志
 
+## v1.5.11
+
+- 指令说明改为用法在前，直接写明可以填写的参数。
+
 ## v1.5.10
 
 新增「✍️ 生文字设置」，合并 [astrbot_plugin_portrayal](https://github.com/Zhalstar/astrbot_plugin_portrayal)（人物画像）的分析功能：

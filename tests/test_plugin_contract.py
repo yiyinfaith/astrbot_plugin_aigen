@@ -20,9 +20,9 @@ class PluginContractTest(unittest.TestCase):
                     and decorator.func.attr == "command"
                 ):
                     registered[ast.literal_eval(decorator.args[0])] = node
-        for name in ("AI充值", "AI余额", "AI账单"):
+        for name, usage in (("AI充值", "<卡密>，"), ("AI余额", "查询"), ("AI账单", "[页码]，")):
             self.assertIn(name, registered)
-            self.assertIn("用法：/" + name, ast.get_docstring(registered[name]))
+            self.assertTrue(ast.get_docstring(registered[name]).startswith(usage), name)
         self.assertNotIn("生成卡密", registered)
         self.assertNotIn("模型价格", registered)
 
